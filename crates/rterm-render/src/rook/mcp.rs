@@ -1,5 +1,4 @@
-//! Per-request MCP server on Rook's private pipes. Only an immutable snapshot
-//! crosses into the worker. It has no pane handle, PTY or application state.
+//! Per-request MCP on private pipes. Screen snapshots and scoped log readers never expose PTY input.
 use super::*;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -12,11 +11,13 @@ pub(crate) enum Grant {
     Deny,
 }
 pub(super) struct Permission {
+    pub log_source: Option<String>,
     pub preview: String,
     pub code: Option<String>,
     pub answer: Option<mpsc::Sender<Grant>>,
 }
 pub(super) struct Server {
+    pub logs: Option<logs::Reader>,
     pub snapshot: String,
     pub allowed: bool,
     pub prompts: mpsc::Sender<Permission>,
@@ -24,21 +25,24 @@ pub(super) struct Server {
     pub wake: Option<crate::Waker>,
 }
 
-fn select(screen: &str, code: &str) -> mlua::Result<String> {
-    use mlua::{ChunkMode, Error, HookTriggers, Lua, LuaOptions, StdLib, VmState};
+pub(super) fn sandbox(code: &str, streaming: bool) -> mlua::Result<(mlua::Lua, mlua::Table)> {
+    use mlua::{Error, HookTriggers, Lua, LuaOptions, StdLib, VmState};
     if code.len() > 4096 {
         return Err(Error::runtime("code limit"));
     }
     let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING, LuaOptions::default())?;
     lua.set_memory_limit(2 * 1024 * 1024)?;
     let start = Instant::now();
-    let remaining = std::sync::atomic::AtomicUsize::new(500);
+    let remaining = std::sync::atomic::AtomicUsize::new(if streaming { 100_000 } else { 500 });
+    let budget = if streaming {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(100)
+    };
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(1000),
         move |_, _| {
-            if remaining.fetch_sub(1, Ordering::Relaxed) == 0
-                || start.elapsed() > Duration::from_millis(100)
-            {
+            if remaining.fetch_sub(1, Ordering::Relaxed) == 0 || start.elapsed() > budget {
                 return Err(Error::runtime("budget"));
             }
             Ok(VmState::Continue)
@@ -71,6 +75,11 @@ fn select(screen: &str, code: &str) -> mlua::Result<String> {
         )?;
     }
     env.set("table", table)?;
+    Ok((lua, env))
+}
+fn select(screen: &str, code: &str) -> mlua::Result<String> {
+    use mlua::{ChunkMode, Error};
+    let (lua, env) = sandbox(code, false)?;
     env.set("lines", lua.create_sequence_from(screen.lines())?)?;
     let result: String = lua
         .load(code)
@@ -99,28 +108,52 @@ impl Server {
         let args = params["arguments"]
             .as_object()
             .ok_or("Недопустимые аргументы MCP")?;
-        let (preview, code) = match params["name"].as_str() {
-            Some("read_screen") if args.is_empty() => (self.snapshot.clone(), None),
-            Some("select_screen") if args.len() == 1 => {
-                let code = params["arguments"]["code"]
-                    .as_str()
-                    .ok_or("Ожидался код Lua")?;
-                let output = select(&self.snapshot, code).map_err(|_| {
-                    "Выборка Lua не выполнена или превышен лимит. Данные не отправлены."
-                })?;
-                (output, Some(code.to_owned()))
+        let log_source = self.logs.as_ref().map(logs::Reader::label);
+        let (preview, code) = if let Some(reader) = self.logs.as_mut() {
+            let name = params["name"].as_str().ok_or("Нет названия инструмента")?;
+            let _ = self.progress.send(match name {
+                "read_scrollback" => "read_scrollback · читаю историю",
+                "read_log_file" => "read_log_file · читаю файл",
+                "watch_logs" => "watch_logs · наблюдаю за новыми строками",
+                "analyze_logs" => "analyze_logs · выполняю выборку Lua",
+                "aggregate_logs" => "aggregate_logs · группирую записи",
+                _ => "search_logs · ищу совпадения",
+            });
+            if let Some(w) = &self.wake {
+                w.wake();
             }
-            _ => return Err("Неизвестный запрос MCP".into()),
-        };
-        let _ = self.progress.send(if code.is_some() {
-            "select_screen · выборка Lua готова"
+            let result = reader.run(name, &params["arguments"])?;
+            let _ = self.progress.send("Выборка журнала · жду подтверждения");
+            (
+                result,
+                args.get("code").and_then(Value::as_str).map(str::to_owned),
+            )
         } else {
-            "read_screen · запрошен текст панели"
-        });
-        if !self.allowed {
+            let pair = match params["name"].as_str() {
+                Some("read_screen") if args.is_empty() => (self.snapshot.clone(), None),
+                Some("select_screen") if args.len() == 1 => {
+                    let code = params["arguments"]["code"]
+                        .as_str()
+                        .ok_or("Ожидался код Lua")?;
+                    let output = select(&self.snapshot, code).map_err(|_| {
+                        "Выборка Lua не выполнена или превышен лимит. Данные не отправлены."
+                    })?;
+                    (output, Some(code.to_owned()))
+                }
+                _ => return Err("Неизвестный запрос MCP".into()),
+            };
+            let _ = self.progress.send(if pair.1.is_some() {
+                "select_screen · выборка Lua готова"
+            } else {
+                "read_screen · запрошен текст панели"
+            });
+            pair
+        };
+        if log_source.is_some() || !self.allowed {
             let (answer, rx) = mpsc::channel();
             self.prompts
                 .send(Permission {
+                    log_source,
                     preview: preview.clone(),
                     code,
                     answer: Some(answer),
@@ -131,7 +164,7 @@ impl Server {
             }
             match rx.recv_timeout(Duration::from_secs(120)) {
                 Ok(Grant::Once) => {}
-                Ok(Grant::Task) => self.allowed = true,
+                Ok(Grant::Task) if self.logs.is_none() => self.allowed = true,
                 _ => return Err("Доступ к экрану не предоставлен.".into()),
             }
         }
@@ -141,7 +174,12 @@ impl Server {
         if let Some(w) = &self.wake {
             w.wake();
         }
-        let text = json!({"text":preview,"taskAccess":self.allowed}).to_string();
+        let text = if let Some(reader) = &self.logs {
+            reader.used.store(true, Ordering::Relaxed);
+            preview
+        } else {
+            json!({"text":preview,"taskAccess":self.allowed}).to_string()
+        };
         Ok(json!({"content":[{"type":"text","text":text}]}))
     }
     pub(super) fn serve(
@@ -151,7 +189,12 @@ impl Server {
         input: Vec<u8>,
     ) -> Result<String, String> {
         let prompt = String::from_utf8(input).map_err(|_| "Некорректный запрос")?;
-        writeln!(stdin, "{}", json!({"prompt":prompt,"maxCalls":1}))
+        let calls = if self.logs.as_ref().is_some_and(|reader| !reader.count_only) {
+            4
+        } else {
+            1
+        };
+        writeln!(stdin, "{}", json!({"prompt":prompt,"maxCalls":calls}))
             .map_err(|_| "Rook не принял запрос")?;
         let mut lines = BufReader::new(stdout);
         for _ in 0..10 {
@@ -172,7 +215,7 @@ impl Server {
                     json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"rterm","version":env!("CARGO_PKG_VERSION")}})
                 }
                 Some("notifications/initialized") => continue,
-                Some("tools/list") => tools(),
+                Some("tools/list") => self.logs.as_ref().map_or_else(tools, logs::Reader::tools),
                 Some("tools/call") => self.tool(&msg["params"])?,
                 _ => return Err("Неизвестный метод MCP".into()),
             };
@@ -209,6 +252,7 @@ mod tests {
     fn code_preview_and_approval_are_bound_to_the_same_snapshot() {
         let (prompts, requests) = mpsc::channel();
         let mut server = Server {
+            logs: None,
             snapshot: "secret\nERROR".into(),
             allowed: false,
             prompts,

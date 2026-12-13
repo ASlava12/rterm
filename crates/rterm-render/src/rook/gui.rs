@@ -23,6 +23,11 @@ const PROMPTS: &[&str] = &[
     "Проверь время работы сервера",
     "/tab",
     "/help",
+    "Сгруппируй ошибки за последние 1000 строк",
+    "Следи за ошибками в логах 20 секунд",
+    "/logs ",
+    "/logs file ",
+    "/logs ssh ",
     "/context",
     "/attach ",
     "/memory",
@@ -218,6 +223,9 @@ fn prompt_title(s: &str) -> &str {
         "/model" => "Модели",
         "/effort" => "Уровень рассуждения",
         "/help" => "Справка",
+        "/logs" => "Анализ истории терминала",
+        "/logs file" => "Локальный файл · путь и вопрос",
+        "/logs ssh" => "Файл по SSH · хост, путь и вопрос",
         "/tab" => "Поиск вкладок",
         "@tab" => "Экран вкладки по номеру",
         "@screen" => "Видимая область",
@@ -2156,6 +2164,9 @@ impl Panel {
                                 "@last ",
                                 "@tab ",
                                 "/tab",
+                                "/logs ",
+                                "/logs file ",
+                                "/logs ssh ",
                                 "/find ",
                                 "/fork",
                                 "/project ",
@@ -2540,7 +2551,24 @@ impl Panel {
                         action = Some(Action::Cancel);
                     }
                 } else if let Some(req) = self.controls.as_ref().and_then(|s| s.permission.as_ref()) {
-                    ui.label(RichText::new("Rook запрашивает текст терминала").strong());
+                    if let Some(source)=&req.log_source {
+                        ui.label(RichText::new("Передать выборку Rook?").strong());
+                        ui.weak(source);
+                        if let Ok(result) = serde_json::from_str::<serde_json::Value>(&req.preview) {
+                            if let Some(count) = result["recordsScanned"].as_u64() {
+                                let mut summary = format!("Обработано строк · {count}");
+                                if let Some(matches) = result["matches"].as_u64() {
+                                    summary.push_str(&format!("    Совпадений · {matches}"));
+                                }
+                                ui.label(RichText::new(summary).color(accent));
+                                if result["ungroupedRecords"].as_u64().unwrap_or(0) > 0 {
+                                    ui.weak("Достигнут лимит групп. Часть записей не вошла в сводку.");
+                                }
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new("Rook запрашивает текст терминала").strong());
+                    }
                     ui.weak(target);
                     if let Some(code) = &req.code {
                         ui.collapsing("Выборка Lua", |ui| { ui.monospace(code); });
@@ -2549,13 +2577,20 @@ impl Panel {
                     egui::CollapsingHeader::new(preview)
                         .default_open(req.preview.len() < 150)
                         .show(ui, |ui| { ui.monospace(&req.preview); });
-                    ui.label("Один раз — только этот результат для ответа. На задачу — весь текст панели после каждого шага.");
+                    if req.log_source.is_some() {
+                        ui.weak("Проверьте выборку на наличие секретов. Разрешение действует один раз.");
+                    } else {
+                        ui.label("Один раз — только этот результат для ответа. На задачу — весь текст панели после каждого шага.");
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for (title, grant) in [
                             ("Один раз", mcp::Grant::Once),
                             ("На задачу", mcp::Grant::Task),
                             ("Отказать", mcp::Grant::Deny),
                         ] {
+                            if req.log_source.is_some() && grant == mcp::Grant::Task {
+                                continue;
+                            }
                             if ui.button(title).clicked() {
                                 action = Some(Action::Grant(grant));
                             }

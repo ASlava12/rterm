@@ -19,6 +19,7 @@ mod interactive;
 mod status;
 mod repl;
 pub(crate) mod jobs;
+mod logs;
 pub(crate) mod mcp;
 mod overview;
 mod paths;
@@ -89,6 +90,7 @@ impl Policy {
 enum Reply {
     Trees(worktrees::Board),
     Profiles(String, Vec<project::Remote>),
+    Logs(String),
     Repair,
     Control(String),
     Replan(String),
@@ -472,6 +474,9 @@ fn call_with_server(
     cancel: &mpsc::Receiver<()>,
     server: Option<mcp::Server>,
 ) -> Result<String, String> {
+    let log_cancel = server.as_ref()
+        .and_then(|s| s.logs.as_ref())
+        .map(|r| r.cancel.clone());
     let program = rook_program();
     let mut child = Command::new(program)
         .args(args)
@@ -533,6 +538,9 @@ fn call_with_server(
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) => {}
             _ => {
+                if let Some(flag) = &log_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("Запрос прерван или время ожидания истекло".into());
@@ -845,6 +853,7 @@ impl Panel {
                 }
             }
             Ok(Reply::Profiles(name, profiles)) => self.select_remote(&name, profiles),
+            Ok(Reply::Logs(answer)) => self.end_controls(&answer),
             Ok(Reply::Repair) => self.repair(),
             Ok(Reply::Control(answer)) => self.control_reply(&answer),
             Ok(Reply::Replan(reason)) => self.replan(reason),
@@ -942,9 +951,14 @@ impl App {
             self.choose_tab(panel.selected);
             return;
         }
-        if let Some(needle) = tabs::query(&panel.question) {
-            self.find_tab(&needle);
-            return;
+        let log_request = panel.project.is_none()
+            && attachment == Attachment::Default
+            && logs::requested(&panel.question);
+        if !log_request {
+            if let Some(needle) = tabs::query(&panel.question) {
+                self.find_tab(&needle);
+                return;
+            }
         }
         let Some(pane) = self
             .tabs
@@ -963,6 +977,10 @@ impl App {
             return;
         }
         let tag = panel.question.split_whitespace().next().unwrap_or("");
+        if log_request {
+            self.rook.as_mut().unwrap().start_logs(pane, self.waker.clone());
+            return;
+        }
         if tag == "/plan" && panel.project.is_none() {
             self.rook
                 .as_mut()

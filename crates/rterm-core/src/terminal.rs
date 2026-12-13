@@ -11,6 +11,8 @@ use vte::{Params, Parser, Perform};
 use crate::color::{Color, NamedColor};
 use crate::grid::{Cell, CellAttrs, Grid, Position, Size};
 
+type LineTap = std::sync::mpsc::SyncSender<(String, bool)>;
+
 const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
 const PRIMARY: usize = 0;
 const ALT: usize = 1;
@@ -340,6 +342,7 @@ pub struct Terminal {
     /// application to drain via `take_completed_lines()`. Capped to avoid
     /// runaway memory when no plugin is consuming them.
     pending_lines: VecDeque<String>,
+    line_tap: Option<LineTap>,
     /// Logical line indices (scrollback first, then grid) where a shell
     /// prompt began, captured from OSC 133 ; A. Shifted when scrollback
     /// overflows so the markers stay aligned with their content.
@@ -803,6 +806,7 @@ impl Terminal {
             cursor_should_blink: true,
             cwd: None,
             pending_lines: VecDeque::new(),
+            line_tap: None,
             prompt_marks: VecDeque::new(),
             command_marks: VecDeque::new(),
             pending_command_finishes: VecDeque::new(),
@@ -1059,6 +1063,26 @@ impl Terminal {
     /// these into the renderer's live palette.
     pub fn take_pending_palette_changes(&mut self) -> Vec<PaletteUpdate> {
         self.pending_palette_changes.drain(..).collect()
+    }
+
+    /// One short-lived observer of primary rows and their wrap flags. Disconnect on
+    /// overflow instead of blocking the PTY or silently dropping log records.
+    pub fn watch_rows(&mut self) -> std::sync::mpsc::Receiver<(String, bool)> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        self.line_tap = Some(tx);
+        rx
+    }
+
+    /// The same masking is used for history and newly completed rows.
+    pub fn log_row(cells: &[Cell], wrapped: bool) -> String {
+        let mut line: String = cells.iter()
+            .filter(|c| !c.attrs.contains(CellAttrs::WIDE_SPACER))
+            .map(|c| if c.attrs.contains(CellAttrs::HIDDEN) || c.ch.is_control() { ' ' } else { c.ch })
+            .collect();
+        if !wrapped {
+            line.truncate(line.trim_end_matches(' ').len());
+        }
+        line
     }
 
     /// Drain all completed lines captured since the last call. Each entry is
@@ -1810,6 +1834,7 @@ impl Terminal {
             cursor_should_blink: &mut self.cursor_should_blink,
             cwd: &mut self.cwd,
             pending_lines: &mut self.pending_lines,
+            line_tap: &mut self.line_tap,
             prompt_marks: &mut self.prompt_marks,
             command_marks: &mut self.command_marks,
             pending_command_finishes: &mut self.pending_command_finishes,
@@ -2253,6 +2278,7 @@ impl Terminal {
             cursor_should_blink: &mut self.cursor_should_blink,
             cwd: &mut self.cwd,
             pending_lines: &mut self.pending_lines,
+            line_tap: &mut self.line_tap,
             prompt_marks: &mut self.prompt_marks,
             command_marks: &mut self.command_marks,
             pending_command_finishes: &mut self.pending_command_finishes,
@@ -2330,6 +2356,7 @@ struct TerminalPerform<'a> {
     cursor_should_blink: &'a mut bool,
     cwd: &'a mut Option<String>,
     pending_lines: &'a mut VecDeque<String>,
+    line_tap: &'a mut Option<LineTap>,
     prompt_marks: &'a mut VecDeque<usize>,
     command_marks: &'a mut VecDeque<usize>,
     pending_command_finishes: &'a mut VecDeque<CommandFinish>,
@@ -2730,6 +2757,15 @@ impl<'a> TerminalPerform<'a> {
     }
 
     fn linefeed(&mut self) {
+        if let Some(tx) = self.line_tap.as_ref() {
+            let grid = &self.grids[*self.active];
+            let wrapped = grid.is_wrapped(self.cursor.row);
+            if *self.active != PRIMARY || !grid.row(self.cursor.row).is_some_and(|cells| {
+                tx.try_send((Terminal::log_row(cells, wrapped), wrapped)).is_ok()
+            }) {
+                *self.line_tap = None;
+            }
+        }
         // Capture the row we're leaving as a "completed line" — plugins use
         // these for output reactivity (rterm.on("output.line", ...)).
         let row_text = self.grids[*self.active]
@@ -3071,6 +3107,7 @@ impl<'a> TerminalPerform<'a> {
             return;
         }
         *self.output_range = None;
+        *self.line_tap = None;
         *self.active = target;
     }
 

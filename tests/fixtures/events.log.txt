@@ -1,0 +1,6 @@
+2025-01-01T10:00:01Z audit: apparmor="DENIED" profile="browser" name="index.html" pid=1234
+2025-01-01T10:00:02Z audit: apparmor="DENIED" profile="browser" name="index.html" pid=5678
+2025-01-01T10:00:03Z ERROR timeout: request from 192.168.1.10 timed out after 5s
+2025-01-01T10:00:04Z ERROR timeout: request from 192.168.1.20 timed out after 5s
+2025-01-01T10:00:05Z ОШИБКА: не удалось прочитать конфигурацию
+2025-01-01T10:00:06Z INFO: служба успешно запущена
