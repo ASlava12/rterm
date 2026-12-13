@@ -5,6 +5,12 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
+## [0.0.15] — 2026-12-13
+
+- Ask about terminal history, local log files and SSH logs in Russian or English. The `/logs` command is optional.
+- Search, group, count and watch log entries or summarize them with sandboxed Lua. Review each result before sharing it with the model.
+- Added an optional Apple Silicon app bundle with Rook and rookd 0.23.2. The standalone packages still work without Rook.
+
 ## [0.0.14] — 2026-12-13
 
 Includes the changes from 0.0.13. The original build used a retired Apple Silicon runner and did not publish binaries. The release workflow now uses the current macOS runner.

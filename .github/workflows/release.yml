@@ -171,6 +171,29 @@ jobs:
           tar -czf "$stage.tar.gz" "$stage"
           echo "ARTIFACT=$stage.tar.gz" >> "$GITHUB_ENV"
 
+      - name: Check out Rook 0.23.2 for the optional macOS app
+        if: runner.os == 'macOS'
+        uses: actions/checkout@v4
+        with:
+          repository: ASlava12/rook
+          ref: 24b033d9d5977c2bf23315f83fc55d95142b269a
+          path: rook-src
+          persist-credentials: false
+
+      - name: Package macOS app with Rook
+        if: runner.os == 'macOS'
+        run: |
+          (cd rook-src && cargo build --locked --release -p rook-cli -p rookd --bins --target-dir target)
+          bash packaging/macos.sh "target/${{ matrix.target }}/release/rterm" rook-src mac-app
+
+      - name: Upload macOS app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-with-rook
+          path: mac-app/*.zip
+          if-no-files-found: error
+
       - name: Package (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -233,6 +256,13 @@ jobs:
       - name: List artifacts
         run: ls -la dist/
 
+      - name: Extract release notes from the changelog
+        run: |
+          awk -v version="[${GITHUB_REF_NAME#v}]" '
+            /^## / { if (found) exit; found = ($2 == version); next }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -240,6 +270,7 @@ jobs:
           # polish the notes before flipping to public.
           draft: ${{ contains(github.ref, '-') }}
           prerelease: ${{ contains(github.ref, '-') }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             dist/*.tar.gz

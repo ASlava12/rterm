@@ -153,7 +153,7 @@ For ties, click a result or use **↑/↓** and **Enter**.
 In terminal mode, other questions use a separate `rook ask` process only on submission.
 No agent installation is required to use the terminal. Set `RTERM_ROOK=off`
 to hide the button and release the shortcut, or set it to the path of a
-Rook executable. On macOS, rterm first checks for a bundled `rook` in Contents/MacOS. Otherwise it looks up `rook` on PATH. Use [Rook 0.23.0](https://github.com/ASlava12/rook/releases/tag/v0.23.0) with its matching daemon for project sessions. The CLI needs
+Rook executable. The optional Apple Silicon `with-rook` zip includes an ad hoc signed, unnotarized rterm.app with both helpers. The standalone archives still work without an agent. On macOS, rterm first checks for a bundled `rook` in Contents/MacOS. Otherwise it looks up `rook` on PATH. Use [Rook 0.23.2](https://github.com/ASlava12/rook/tree/24b033d9d5977c2bf23315f83fc55d95142b269a) with its matching daemon for project sessions. The CLI needs
 `ask --mcp-stdio` and `check-command`. Use `./run-with-rook.sh` with the
 two sibling checkouts to build both. Select a model with tool calling support.
 
@@ -348,6 +348,59 @@ text. Inspect the preview and code before approving.
   access in this chat. Explicit one-time attachments never grant that access.
 
 [Screen permission example](docs/rook-mcp.png)
+
+### Large logs in terminal chats
+
+Ask directly in a terminal chat. Common Russian and English questions
+select read-only log tools automatically.
+
+| Request | Input |
+|---|---|
+| `Сгруппируй ошибки в логах и покажи частоту` | Retained scrollback and visible rows of the bound pane |
+| `Count timeouts in the last 100000 lines of "/tmp/app 1.log"` | Local UTF-8 file |
+| `Найди ошибки в user@server:/var/log/syslog` | Remote file over a separate OpenSSH connection |
+| `Следи за ошибками в логах 20 секунд` | New primary terminal rows during a short watch |
+
+Use an absolute path, quoted if it contains spaces. When SSH is detected,
+specify the remote host or say `локальный файл` for a file on this computer.
+The explicit forms `/logs question`, `/logs file /path question` and
+`/logs ssh user@host /path question` still work. The host can be an
+SSH config alias. Remote reads require a trusted host key, noninteractive
+authentication and Python 3.9+ on a POSIX host. A fixed reader streams bytes
+over SSH to the local scanner. It does not type into the interactive session.
+Use a file for managed tmux or full-screen applications.
+
+The model receives your question and a fixed set of read-only tools. The
+source comes from your request. Review each result before sharing it, including
+in Free mode. Denying a result stops the request. Previously approved results
+have already been sent. Normal screen grants do not cover history or files.
+Keep using `@screen` for just the screen. Explicit scrollback questions and
+phrases such as `Проанализируй логи` also select the log reader.
+
+- `read_scrollback` and `read_log_file` return pages with a zero-based offset.
+  Terminal history is frozen on first read, rejoins soft wraps and masks
+  concealed cells. It is limited to 32 MiB and the configured scrollback
+  (10,000 rendered rows by default). File pages reopen the file.
+- `search_logs` counts case-insensitive literal matches across the requested
+  range and returns bounded examples. `aggregate_logs` groups normalized
+  512-byte prefixes and reports overflow beyond 2,048 groups. Counts by group
+  are approximate. Record numbers start at one inside the selected range.
+- `analyze_logs` uses the restricted Lua environment above. Return a line
+  callback and a summary callback as in [count.lua](tests/fixtures/count.lua).
+  The streaming budget is about 100 million instructions and 60 seconds.
+- `watch_logs` observes new completed lines for 1–30 seconds and returns a
+  summary at the end. Only one terminal observer runs per pane. A second
+  watch, switching to the alternate screen or overflowing the queue interrupts it.
+
+Add `одним числом` or `count only` to allow a single counting call with
+no sample rows and no custom Lua. Other log questions allow up to four
+tool calls in 180 seconds including approvals.
+Each scan allows up to 60 seconds, 4 GiB and 64 KiB per record including LF.
+Use `last` to select the tail (up to 10 million records). Older rows evicted
+from terminal history can only be analyzed if preserved elsewhere.
+
+Run `python3 tests/rook_logs.py` with the disposable SSH fixture to exercise
+100,000-line scans, MCP previews and Lua through the real Rook CLI.
 
 ### Following a request
 
