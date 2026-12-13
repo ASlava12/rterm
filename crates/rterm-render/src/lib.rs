@@ -21,6 +21,8 @@ pub fn validates_as_image(bytes: &[u8]) -> bool {
 pub mod palette;
 pub mod highlight;
 pub(crate) mod tree;
+mod session_layout;
+pub use session_layout::MAX_SESSION_PANES;
 pub mod action;
 pub use action::AppAction;
 pub use gpu::GpuState;
@@ -34,13 +36,18 @@ mod global_hotkey;
 mod paste_confirm;
 mod suggestion_popup;
 mod keybind;
+mod mac_keys;
 mod layout;
 mod window_ops;
 mod input;
 mod event_loop;
 mod gpu;
+mod dialogs;
 mod payload;
 mod overlay;
+mod rook;
+pub use rook::bridge::TmuxRoute;
+mod ui_text;
 pub use keybind::UserBinding;
 use keybind::KeyMatch;
 #[cfg(test)]
@@ -349,6 +356,9 @@ pub trait TerminalIo: Send + Sync {
 /// One restored tab entry — cwd and optional custom title.
 #[derive(Debug, Clone, Default)]
 pub struct RestoredTab {
+    pub layout_v1: Option<String>,
+    pub tmux_key: Option<String>,
+    pub chat_key: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
 }
@@ -659,7 +669,7 @@ pub struct TextLayer {
     /// overlay-bg layer so the menu text sits on top of its panel.
     overlay_renderer: TextRenderer,
     buffers: Vec<Buffer>,
-    header_buffer: Buffer,
+    header: ui_text::Labels,
     /// Right-anchored mini-buffer for the minimize / maximize / close
     /// glyphs that float at the trailing edge of the header. Living in
     /// its OWN buffer lets us position it pixel-exactly via the
@@ -667,25 +677,11 @@ pub struct TextLayer {
     /// main header text with spaces and hoping cosmic-text's widths
     /// match `unicode_width`.
     header_right_buffer: Buffer,
-    /// Tab-strip glyph buffer. Lives separately from `header_buffer`
-    /// (which carries the hamburger + new-tab chrome that DOESN'T
-    /// scroll) so we can position its TextArea independently and
-    /// have the tab labels physically slide with `tab_scroll_offset`.
-    /// Without this split, scrolling moved the chip-fill quads but
-    /// left the glyph text anchored to the header left — labels and
-    /// chips drifted apart visibly.
-    header_tabs_buffer: Buffer,
-    /// Cursor-following ghost label rendered ONLY while a tab drag
-    /// is in flight. The ghost CHIP background is drawn via
-    /// `tab_bar_quads` at `cursor.x - press_offset`, but the label
-    /// text used to stay parked at the source slot (just dimmed) —
-    /// reads as a disconnected drop-shadow. This buffer carries
-    /// just the dragged tab's label and its TextArea is positioned
-    /// to land exactly on top of the ghost chip, closing the visual
-    /// gap. Empty buffer when no drag is active.
-    header_tabs_ghost_buffer: Buffer,
+    tabs: ui_text::Labels,
+    ghost: ui_text::Labels,
     /// Bottom-of-window status bar text — shell name, cwd, pane count.
     status_bar_buffer: Buffer,
+    status_labels: ui_text::Labels,
     /// In-flight IME composition (preedit) text, drawn inline at the
     /// cursor. Empty most of the time.
     ime_buffer: Buffer,
@@ -784,6 +780,7 @@ pub struct HeaderRightDraw<'a> {
 
 /// Bottom-of-window status bar text (shell, cwd, pane info).
 pub struct StatusBarDraw<'a> {
+    pub editing: bool,
     pub spans: SpanList<'a>,
     pub rect: PaneRect,
 }
@@ -998,22 +995,10 @@ impl TextLayer {
         )
         .unwrap_or_else(|| (font_size * 0.6).max(1.0));
 
-        let mut header_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
-        header_buffer.set_monospace_width(&mut font_system, Some(cell_width));
-        // Header is strictly single-line — disable cosmic-text's
-        // default Word/Glyph wrap so overflow beyond the clipped
-        // buffer width doesn't spawn a phantom second row underneath
-        // the tab strip.
-        header_buffer.set_wrap(&mut font_system, Wrap::None);
         let mut header_right_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         header_right_buffer.set_monospace_width(&mut font_system, Some(cell_width));
-        let mut header_tabs_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
-        header_tabs_buffer.set_monospace_width(&mut font_system, Some(cell_width));
-        header_tabs_buffer.set_wrap(&mut font_system, Wrap::None);
-        let mut header_tabs_ghost_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
-        header_tabs_ghost_buffer.set_monospace_width(&mut font_system, Some(cell_width));
-        header_tabs_ghost_buffer.set_wrap(&mut font_system, Wrap::None);
         let mut status_bar_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        status_bar_buffer.set_wrap(&mut font_system, Wrap::None);
         status_bar_buffer.set_monospace_width(&mut font_system, Some(cell_width));
         let mut ime_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         ime_buffer.set_monospace_width(&mut font_system, Some(cell_width));
@@ -1030,11 +1015,12 @@ impl TextLayer {
             renderer,
             overlay_renderer,
             buffers: Vec::new(),
-            header_buffer,
+            header: Default::default(),
             header_right_buffer,
-            header_tabs_buffer,
-            header_tabs_ghost_buffer,
+            tabs: Default::default(),
+            ghost: Default::default(),
             status_bar_buffer,
+            status_labels: Default::default(),
             ime_buffer,
             overlay_buffer,
             font_size,
@@ -1053,9 +1039,7 @@ impl TextLayer {
     }
 
     pub fn header_height(&self) -> f32 {
-        // Single-row Chrome-style strip: hamburger + tabs + `+` +
-        // window controls, all on one line. ~1.6× line_height gives
-        // tab chips comfortable vertical padding above/below text.
+        // Leave vertical padding for the tab labels.
         (self.line_height * 1.6 + 6.0).max(self.line_height + 4.0)
     }
 
@@ -1115,9 +1099,7 @@ impl TextLayer {
         // rect anchored to `cell_width` already moved — produced the
         // "controls drift / icons cut off when font size grows" bug.
         for b in [
-            &mut self.header_buffer,
             &mut self.header_right_buffer,
-            &mut self.header_tabs_buffer,
             &mut self.status_bar_buffer,
             &mut self.ime_buffer,
             &mut self.overlay_buffer,
@@ -1174,9 +1156,7 @@ impl TextLayer {
         .unwrap_or_else(|| (self.font_size * 0.6).max(1.0));
         self.cell_width = cell_width;
         for b in [
-            &mut self.header_buffer,
             &mut self.header_right_buffer,
-            &mut self.header_tabs_buffer,
             &mut self.status_bar_buffer,
             &mut self.ime_buffer,
             &mut self.overlay_buffer,
@@ -1287,61 +1267,6 @@ impl TextLayer {
             buf.shape_until_scroll(&mut self.font_system, false);
         }
 
-        if let Some(h) = header {
-            // Sized to the CLIPPED width (right_clip - rect.left)
-            // rather than the full header rect. Without this cosmic-
-            // text uses the buffer width as its wrap boundary —
-            // when the combined tab labels are longer than the
-            // window-controls reserve allows, the overflow wraps
-            // onto a phantom second row visible below the tab strip.
-            // Setting `set_size` to the clipped width tells cosmic-
-            // text the actual horizontal budget so it truncates
-            // (with `right_clip` doing the final pixel-level clip
-            // for stragglers that round up at glyph edges).
-            let clip_w = h
-                .right_clip
-                .map(|r| (r - h.rect.left).max(0.0))
-                .unwrap_or(h.rect.width);
-            self.header_buffer.set_size(
-                &mut self.font_system,
-                Some(clip_w),
-                Some(h.rect.height),
-            );
-            self.header_buffer.set_rich_text(
-                &mut self.font_system,
-                h.spans.iter().map(|(s, fg, bold)| {
-                    let mut a = default_attrs.color(GlyphColor::rgb(fg[0], fg[1], fg[2]));
-                    if *bold {
-                        a = a.weight(Weight::BOLD);
-                    }
-                    (*s, a)
-                }),
-                default_attrs,
-                Shaping::Advanced,
-            );
-            self.header_buffer.shape_until_scroll(&mut self.font_system, false);
-        }
-        if let Some(h) = header_tabs {
-            self.header_tabs_buffer.set_size(
-                &mut self.font_system,
-                Some(h.width.max(1.0)),
-                Some(h.height),
-            );
-            self.header_tabs_buffer.set_rich_text(
-                &mut self.font_system,
-                h.spans.iter().map(|(s, fg, bold)| {
-                    let mut a = default_attrs.color(GlyphColor::rgb(fg[0], fg[1], fg[2]));
-                    if *bold {
-                        a = a.weight(Weight::BOLD);
-                    }
-                    (*s, a)
-                }),
-                default_attrs,
-                Shaping::Advanced,
-            );
-            self.header_tabs_buffer.shape_until_scroll(&mut self.font_system, false);
-        }
-
         self.viewport.update(
             queue,
             Resolution { width: viewport_size.0, height: viewport_size.1 },
@@ -1366,96 +1291,23 @@ impl TextLayer {
                 custom_glyphs: &[],
             })
             .collect();
+        let grid = ui_text::Grid { cell: self.cell_width, line: self.line_height, size: self.font_size, mono: family };
+        let row = |left, top, width, height: f32| PaneRect {
+            left, top: top + ((height - grid.line) * 0.5).max(0.0), width, height: grid.line,
+        };
         if let Some(h) = header {
-            // Vertically center the single text line in the taller
-            // Chrome-style header bar so the tab labels look anchored
-            // rather than top-glued.
-            let text_offset = ((h.rect.height - self.line_height) * 0.5).max(0.0);
-            // Hard right-edge clip — tab labels that would otherwise
-            // overflow into the window-control strip (the trailing
-            // minimize / maximize / close cluster sharing the same
-            // row) are pixel-clipped here instead of relying on the
-            // glyph-rendering side to short-circuit. Without this
-            // the very last tab visually overlaps the icons even
-            // after `tab_layout` reserved cells for them — glyphon
-            // would happily paint beyond `tabs_right` since its
-            // bounds were the full header rect.
-            let right_px = h.right_clip
-                .unwrap_or(h.rect.left + h.rect.width) as i32;
-            main_areas.push(TextArea {
-                buffer: &self.header_buffer,
-                left: h.rect.left,
-                top: h.rect.top + text_offset,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: h.rect.left as i32,
-                    top: h.rect.top as i32,
-                    right: right_px,
-                    bottom: (h.rect.top + h.rect.height) as i32,
-                },
-                default_color: GlyphColor::rgb(220, 220, 220),
-                custom_glyphs: &[],
-            });
+            let r = h.rect;
+            self.header.draw(&mut self.font_system, &grid, &h.spans,
+                row(r.left, r.top, r.width, r.height),
+                (r.left, h.right_clip.unwrap_or(r.left + r.width)), &mut main_areas);
         }
         if let Some(h) = header_tabs {
-            // Vertically center the tab labels in the strip — same
-            // offset the static `header_buffer` uses, so the two
-            // rows align on the same baseline.
-            let text_offset = ((h.height - self.line_height) * 0.5).max(0.0);
-            main_areas.push(TextArea {
-                buffer: &self.header_tabs_buffer,
-                left: h.left,
-                top: h.top + text_offset,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: h.left_clip as i32,
-                    top: h.top as i32,
-                    right: h.right_clip as i32,
-                    bottom: (h.top + h.height) as i32,
-                },
-                default_color: GlyphColor::rgb(220, 220, 220),
-                custom_glyphs: &[],
-            });
+            self.tabs.draw(&mut self.font_system, &grid, &h.spans,
+                row(h.left, h.top, h.width, h.height), (h.left_clip, h.right_clip), &mut main_areas);
         }
-        // Ghost-label glyphs for a tab being dragged. Shaped into a
-        // separate buffer + emitted as the last header TextArea so
-        // it draws ON TOP of the regular tab labels — closing the
-        // visual gap where the chip background follows the cursor
-        // but the label text used to stay parked at the source slot.
-        if let Some(g) = header_tabs_ghost {
-            self.header_tabs_ghost_buffer.set_size(
-                &mut self.font_system,
-                Some(g.width.max(1.0)),
-                Some(g.height),
-            );
-            self.header_tabs_ghost_buffer.set_rich_text(
-                &mut self.font_system,
-                g.spans.iter().map(|(s, fg, bold)| {
-                    let mut a = default_attrs.color(GlyphColor::rgb(fg[0], fg[1], fg[2]));
-                    if *bold {
-                        a = a.weight(Weight::BOLD);
-                    }
-                    (*s, a)
-                }),
-                default_attrs,
-                Shaping::Advanced,
-            );
-            self.header_tabs_ghost_buffer.shape_until_scroll(&mut self.font_system, false);
-            let text_offset = ((g.height - self.line_height) * 0.5).max(0.0);
-            main_areas.push(TextArea {
-                buffer: &self.header_tabs_ghost_buffer,
-                left: g.left,
-                top: g.top + text_offset,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: g.left as i32,
-                    top: g.top as i32,
-                    right: (g.left + g.width) as i32,
-                    bottom: (g.top + g.height) as i32,
-                },
-                default_color: GlyphColor::rgb(220, 220, 220),
-                custom_glyphs: &[],
-            });
+        if let Some(h) = header_tabs_ghost {
+            self.ghost.draw(&mut self.font_system, &grid, &h.spans,
+                row(h.left, h.top, h.width, h.height), (h.left, h.left + h.width), &mut main_areas);
         }
         if let Some(h) = header_right {
             // Shape into the dedicated right buffer, then position by
@@ -1495,8 +1347,13 @@ impl TextLayer {
                 custom_glyphs: &[],
             });
         }
-        // Status-bar text at the very bottom of the window.
-        if let Some(h) = status_bar {
+        let mut overlay_areas: Vec<TextArea> = Vec::new();
+        // Status text follows its background in the overlay pass.
+        if let Some(h) = status_bar.filter(|h| !h.editing) {
+            let r = h.rect;
+            self.status_labels.draw(&mut self.font_system, &grid, &h.spans,
+                row(r.left, r.top, r.width, r.height), (r.left, r.left + r.width), &mut overlay_areas);
+        } else if let Some(h) = status_bar {
             self.status_bar_buffer.set_size(
                 &mut self.font_system,
                 Some(h.rect.width),
@@ -1516,7 +1373,7 @@ impl TextLayer {
             );
             self.status_bar_buffer.shape_until_scroll(&mut self.font_system, false);
             let text_offset = ((h.rect.height - self.line_height) * 0.5).max(0.0);
-            main_areas.push(TextArea {
+            overlay_areas.push(TextArea {
                 buffer: &self.status_bar_buffer,
                 left: h.rect.left,
                 top: h.rect.top + text_offset,
@@ -1574,9 +1431,10 @@ impl TextLayer {
         // renderer so we can sandwich the overlay-bg quads between the
         // two text passes. Otherwise pane glyphs land on top of the
         // panel — the original bleed-through bug.
-        let mut overlay_areas: Vec<TextArea> = Vec::new();
         if let Some(o) = overlay {
-            self.overlay_buffer.set_size(
+            let buffer = &mut self.overlay_buffer;
+            let areas = &mut overlay_areas;
+            buffer.set_size(
                 &mut self.font_system,
                 Some(o.rect.width),
                 Some(o.rect.height),
@@ -1586,11 +1444,11 @@ impl TextLayer {
             // edge of the rect). Everyone else gets the default
             // word wrap so help / palette text breaks at word
             // boundaries.
-            self.overlay_buffer.set_wrap(
+            buffer.set_wrap(
                 &mut self.font_system,
                 if o.nowrap { Wrap::None } else { Wrap::WordOrGlyph },
             );
-            self.overlay_buffer.set_rich_text(
+            buffer.set_rich_text(
                 &mut self.font_system,
                 o.spans.iter().map(|(s, fg, bold)| {
                     let mut a = default_attrs.color(GlyphColor::rgb(fg[0], fg[1], fg[2]));
@@ -1602,9 +1460,9 @@ impl TextLayer {
                 default_attrs,
                 Shaping::Advanced,
             );
-            self.overlay_buffer.shape_until_scroll(&mut self.font_system, false);
-            overlay_areas.push(TextArea {
-                buffer: &self.overlay_buffer,
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            areas.push(TextArea {
+                buffer,
                 left: o.rect.left,
                 top: o.rect.top,
                 scale: 1.0,
@@ -1782,6 +1640,10 @@ pub struct Pane {
     pub last_foreground_process: Mutex<Option<String>>,
     #[allow(dead_code)]
     keepalive: Box<dyn std::any::Any + Send>,
+    /// Identity of a trusted persistent SSH profile, independent of OSC titles.
+    pub tmux_key: Option<String>,
+    pub tmux_route: Option<TmuxRoute>,
+    tmux_inputs: Mutex<rook::tmux::Inputs>,
     /// Per-pane command-line accumulator. Receives every byte we
     /// write to the PTY via `send_input`, peels off ESC sequences /
     /// control bytes, and records cleaned commands into the shared
@@ -1844,12 +1706,19 @@ impl Pane {
             progress: Mutex::new(None),
             last_foreground_process: Mutex::new(None),
             keepalive,
+            tmux_key: None,
+            tmux_route: None,
+            tmux_inputs: Mutex::default(),
             command_capture: command_capture::CommandCapture::new(
                 history,
                 history_context,
                 redact_pasted,
             ),
         }
+    }
+
+    fn disconnected_ssh(&self) -> bool {
+        self.tmux_key.is_some() && !self.alive.load(Ordering::Relaxed)
     }
 
     /// This pane's command-history context bucket (profile name, or `*`).
@@ -1864,6 +1733,7 @@ impl Pane {
     /// `pane.send_input(...)` calls so we record what the user
     /// types without scattering capture hooks across the renderer.
     pub(crate) fn send_input(&self, bytes: &[u8]) {
+        self.track_tmux_input(bytes);
         self.command_capture.feed(bytes);
         self.io.write_input(bytes);
     }
@@ -1913,6 +1783,11 @@ pub trait PaneSpawner: Send + Sync {
     /// don't support profiles still work.
     fn spawn_pane_with_profile(&self, cwd: Option<&str>, _profile: &str) -> Result<Pane> {
         self.spawn_pane(cwd)
+    }
+
+    /// Reconnect only to a currently configured, matching persistent SSH profile.
+    fn restore_tmux(&self, _key: &str) -> Result<Pane> {
+        Err(anyhow!("SSH session restoration unavailable"))
     }
 
     /// Hand the spawner a [`Waker`] so the PTY reader threads it
@@ -2033,8 +1908,8 @@ impl Tab {
     }
 }
 
-const PAD: f32 = 4.0;
-const SPLIT_GAP: f32 = 3.0;
+const PAD: f32 = 12.0;
+const SPLIT_GAP: f32 = 8.0;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2162,28 +2037,25 @@ struct SearchState {
 /// In-flight tab-rename modal. Lives as long as the user is typing a
 /// new title; Enter commits and clears, Esc cancels.
 #[derive(Debug, Clone)]
+enum RenameTarget {
+    Terminal(usize),
+    Rook(u64),
+}
+
 struct RenameTabState {
-    /// 0-based tab index whose title is being edited.
-    tab_idx: usize,
+    target: RenameTarget,
     /// Working buffer for the new title.
     buffer: String,
-    /// Caret position inside `buffer`, in bytes — kept in sync with
-    /// the chars we append/pop so cursor rendering and edits agree.
-    cursor: usize,
-    /// `true` until the user has typed / arrow'd / Backspace'd — first
-    /// printable character replaces the prefilled title (browser
-    /// "select-all-on-focus" convention without true selection).
+    /// Select the prefilled title once when opening the editor.
     pristine: bool,
 }
 
-/// A clickable region inside the settings overlay. The settings overlay
-/// is text-rendered but tracks pixel hit-zones for every interactive
-/// element (theme rows, +/− buttons, toggles) so the mouse can drive it
-/// the same way the keyboard shortcuts do.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum SettingsHit {
     /// Switch to this built-in theme.
     Theme(&'static str),
+    RookDock(rook::Side),
+    RookHistory(bool),
     /// Bump font size by `delta` points. `0.0` resets to initial.
     FontDelta(f32),
     /// Bump window opacity by `delta` (0..=1). `0.0` resets to initial.
@@ -2234,6 +2106,8 @@ struct ContextMenu {
 /// Boxed callback the App invokes when the active theme changes — used
 /// by rterm-app to persist the choice back to `~/.config/rterm/config.toml`.
 pub type ThemeChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type RookHistoryCallback = Arc<dyn Fn(bool) + Send + Sync>;
+pub type RookDockCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Same shape as [`ThemeChangeCallback`], invoked when the user toggles
 /// `[image].auto_detect` from the Settings overlay. rterm-app
@@ -2448,7 +2322,7 @@ impl AbsPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveSelection {
     pane_idx: usize,
     anchor: AbsPoint,
@@ -2550,8 +2424,7 @@ impl ActiveSelection {
 /// Side-channel events the renderer's `EventLoop` can receive from
 /// background threads via [`winit::event_loop::EventLoopProxy`].
 ///
-/// Today the only producer is the optional Windows global-hotkey
-/// worker (see `global_hotkey::install_global_hotkey`). The variant
+/// The enum
 /// stays `non_exhaustive` so we can add more out-of-band wake-up
 /// sources (cron-like timers, IPC bridge) without breaking external
 /// match arms.
@@ -2563,6 +2436,8 @@ pub enum UserEvent {
     /// The main thread responds by calling `toggle_guake` and forcing
     /// the window to the foreground if it was unfocused.
     GuakeGlobalHotkey,
+    /// Process a linked chat even when the OS suspends redraws.
+    RookBrowser,
     /// A background thread (a PTY reader) produced output and the
     /// window needs to repaint. The event loop is otherwise idle
     /// (`ControlFlow::Wait`); this wakes it. Coalesced via the
@@ -2742,6 +2617,12 @@ pub struct RunConfig {
     /// back to `~/.config/rterm/config.toml` under `[appearance].theme`.
     /// `None` disables persistence.
     pub on_theme_change: Option<ThemeChangeCallback>,
+    pub rook_dock: String,
+    pub restore_rook_chats: bool,
+    pub on_rook_history_change: Option<RookHistoryCallback>,
+    pub rook_policy: String,
+    pub on_rook_policy_change: Option<RookDockCallback>,
+    pub on_rook_dock_change: Option<RookDockCallback>,
     /// Persistence callback for the Settings overlay's
     /// `[x] Auto-detect inline images` checkbox. When `Some`,
     /// flipping the box invokes this with the new value so
@@ -2753,10 +2634,8 @@ pub struct RunConfig {
     /// `[highlight].enabled` in config.toml. `None` disables
     /// persistence (the toggle still works for the session).
     pub on_highlight_change: Option<HighlightToggleCallback>,
-    /// Whether the OS should draw the window title bar and decorations.
-    /// `false` (default) makes rterm own the entire window chrome —
-    /// matches the Chrome/Firefox look. Set to `true` to fall back to
-    /// the platform's native title bar (useful on tiling WMs).
+    /// Request a separate system title bar. The default integrates the
+    /// tab strip with native macOS buttons or client-side controls elsewhere.
     pub os_decorations: bool,
     /// OSC 52 clipboard-write policy. `false` (default) blocks shell-
     /// issued `\\e]52;c;<base64>\\e\\\\` from touching the system
@@ -2927,10 +2806,6 @@ pub struct App {
     /// `TAB_SWITCH_ANIM_MS`. Used by `tab_bar_quads` to interpolate the
     /// stripe position so the active marker visibly slides between tabs.
     tab_switch_anim: Option<TabSwitchAnim>,
-    /// Pixel hit zones for the settings overlay's clickable elements
-    /// (themes, +/− buttons, toggles). Rebuilt every time we render
-    /// the overlay so resizes / font changes stay in sync.
-    settings_hits: Vec<(PaneRect, SettingsHit)>,
     /// True when the user clicked the `≡` hamburger glyph in the header
     /// bar. Same modality as `context_menu`, just opened from a fixed
     /// anchor in the header rather than the cursor position.
@@ -2946,6 +2821,13 @@ pub struct App {
     /// the user switches via `cycle_theme` / settings UI / Lua
     /// `set_theme`. `None` means "don't persist" (e.g. tests).
     on_theme_change: Option<ThemeChangeCallback>,
+    rook_side: rook::Side,
+    restore_rook_chats: bool,
+    on_rook_history_change: Option<RookHistoryCallback>,
+    rook_policy: String,
+    on_rook_policy_change: Option<RookDockCallback>,
+    rook_background: Vec<rook::Panel>,
+    on_rook_dock_change: Option<RookDockCallback>,
     /// Persistence sink for the auto-detect toggle. See
     /// [`RunConfig::on_image_auto_detect_change`].
     on_image_auto_detect_change: Option<ImageAutoDetectCallback>,
@@ -2956,6 +2838,7 @@ pub struct App {
     /// construction so the `resumed()` event creates the window with
     /// the matching `WindowAttributes::with_decorations` flag.
     os_decorations: bool,
+    rook: Option<rook::Panel>,
     /// Command palette state (Ctrl+Shift+P). When Some, the keyboard is
     /// captured and the palette overlay renders.
     palette: Option<PaletteState>,
@@ -3192,6 +3075,12 @@ impl App {
             active_theme,
             profile_names,
             on_theme_change,
+            on_rook_dock_change,
+            rook_dock,
+            rook_policy,
+            restore_rook_chats,
+            on_rook_history_change,
+            on_rook_policy_change,
             on_image_auto_detect_change,
             on_highlight_change,
             os_decorations,
@@ -3273,7 +3162,6 @@ impl App {
             rename_tab: None,
             last_tab_click: None,
             tab_switch_anim: None,
-            settings_hits: Vec::new(),
             show_app_menu: false,
             active_theme: if active_theme.trim().is_empty() {
                 "default".to_string()
@@ -3282,9 +3170,17 @@ impl App {
             },
             profile_names,
             on_theme_change,
+            on_rook_dock_change,
+            rook_side: rook::Side::parse(&rook_dock),
             on_image_auto_detect_change,
             on_highlight_change,
             os_decorations,
+            rook: None,
+            rook_policy,
+            restore_rook_chats,
+            on_rook_history_change,
+            on_rook_policy_change,
+            rook_background: Vec::new(),
             palette: None,
             window_focused: true,
             save_scrollback_on_exit,
@@ -3351,7 +3247,7 @@ impl App {
                 .unwrap_or(false);
         // Window-edge resize zones take cursor priority — without them
         // users can't tell where to grab to resize a borderless window.
-        let window_edge = if !self.os_decorations {
+        let window_edge = if !self.native_controls() {
             self.window_edge_at(x, y)
         } else {
             None
@@ -3363,6 +3259,10 @@ impl App {
                 ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
                 ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
             }
+        } else if let Some(icon) = self.rook_divider(x, y) {
+            icon
+        } else if self.gui_modal() || self.rook_hit(x,y) {
+            self.state.as_ref().map_or(CursorIcon::Default, |s| s.gui_cursor())
         } else if self.tab_dragging.is_some() {
             // Active tab drag — show "grabbing" so the user gets visual
             // confirmation that the press is being held and the
@@ -3482,6 +3382,12 @@ impl App {
         let mut consider = |t: Instant| {
             next = Some(next.map_or(t, |c: Instant| c.min(t)));
         };
+        if let Some(t) = self.state.as_ref().and_then(|s| s.gui_deadline()) {
+            consider(t);
+        }
+        if self.rook.iter().chain(&self.rook_background).any(|p| p.watching() || p.auto_pending || p.navigating()) {
+            consider(now + Duration::from_millis(150));
+        }
         // Cursor blink: wake at the next half-period boundary.
         if self.focused_cursor_blinks() {
             let half = (CURSOR_BLINK_PERIOD_MS / 2) as u64;
@@ -3649,7 +3555,7 @@ impl App {
         // used to keep reporting hits, so a click on the rightmost
         // cells of the tab strip triggered an INVISIBLE control;
         // worst case the phantom Close exited the app.
-        if self.os_decorations {
+        if self.native_controls() {
             return None;
         }
         let rect = self.header_rect()?;
@@ -3740,13 +3646,7 @@ impl App {
         let active = idx == self.active_tab;
         let activity = !active
             && tab.panes().iter().any(|p| p.activity.load(Ordering::Relaxed));
-        let prefix = if active {
-            "▌"
-        } else if activity {
-            "•"
-        } else {
-            " "
-        };
+        let prefix = if activity { " •" } else { " " };
         let label = if let Some(p) = tab.focused_pane() {
             let zoom_marker = if tab.zoomed { " ⛶" } else { "" };
             let pane_count = tab.pane_count();
@@ -3756,6 +3656,7 @@ impl App {
                 String::new()
             };
             let name = match tab.custom_title.as_deref() {
+                _ if p.disconnected_ssh() => format!("Offline · {}", trim_label(p.history_context(), 10)),
                 Some(s) if !s.is_empty() => trim_label(s, 14),
                 _ => trim_label(&p.display_title(), 14),
             };
@@ -3767,7 +3668,7 @@ impl App {
                 zoom = zoom_marker,
             )
         } else {
-            format!("{} {} ", prefix, idx + 1)
+            format!("{prefix}  ")
         };
         use unicode_width::UnicodeWidthChar;
         let body_cells = label
@@ -3807,12 +3708,12 @@ impl App {
         if cell_w <= 0.0 {
             return None;
         }
-        let hb_end = rect.left as f64 + HAMBURGER_WIDTH_CELLS as f64 * cell_w;
+        let hb_end = rect.left as f64 + (HAMBURGER_WIDTH_CELLS + if rook::enabled() { 8 } else { 0 }) as f64 * cell_w;
         // Reserve the trailing N cells for the window controls
         // (min / max / close), plus an extra `TAB_CONTROLS_GAP_CELLS`
         // of breathing room so the very last tab doesn't visually
         // butt up against the close button.
-        let controls_cells = if self.os_decorations {
+        let controls_cells = if self.native_controls() {
             0.0
         } else {
             WINDOW_CONTROLS_WIDTH_CELLS as f64 + TAB_CONTROLS_GAP_CELLS as f64
@@ -3886,8 +3787,8 @@ impl App {
         let Some(rect) = self.header_rect() else { return 0.0 };
         let Some(state) = self.state.as_ref() else { return 0.0 };
         let cell_w = state.text.cell_width() as f64;
-        let hb_end = rect.left as f64 + HAMBURGER_WIDTH_CELLS as f64 * cell_w;
-        let controls_cells = if self.os_decorations {
+        let hb_end = rect.left as f64 + (HAMBURGER_WIDTH_CELLS + if rook::enabled() { 8 } else { 0 }) as f64 * cell_w;
+        let controls_cells = if self.native_controls() {
             0.0
         } else {
             WINDOW_CONTROLS_WIDTH_CELLS as f64 + TAB_CONTROLS_GAP_CELLS as f64
@@ -3930,7 +3831,7 @@ impl App {
         let visible_left = layout.hamburger_end;
         let visible_right = layout.tab_strip_rect.left as f64
             + layout.tab_strip_rect.width as f64
-            - if self.os_decorations {
+            - if self.native_controls() {
                 0.0
             } else {
                 let cell_w = self
@@ -4019,29 +3920,21 @@ impl App {
         self.overlay_visible_lines(4, PALETTE_VISIBLE_ROWS)
     }
 
-    /// Mouse press while the settings overlay is open. Looks up which
-    /// clickable element (theme row, +/− button, toggle) the click
-    /// landed on; clicks outside the overlay close it.
-    fn handle_settings_press(&mut self, x: f64, y: f64) -> bool {
-        let xf = x as f32;
-        let yf = y as f32;
-        let hit = self
-            .settings_hits
-            .iter()
-            .find(|(r, _)| {
-                xf >= r.left
-                    && xf < r.left + r.width
-                    && yf >= r.top
-                    && yf < r.top + r.height
-            })
-            .map(|(_, h)| h.clone());
+    fn apply_setting(&mut self, hit: SettingsHit) {
         match hit {
-            Some(SettingsHit::Theme(name)) => {
+            SettingsHit::RookHistory(enabled) => {
+                self.restore_rook_chats = enabled;
+                if let Some(save) = &self.on_rook_history_change {
+                    save(enabled);
+                }
+            }
+            SettingsHit::RookDock(side) => self.set_rook_side(side),
+            SettingsHit::Theme(name) => {
                 if let Some((canon, pal)) = palette::theme_by_name(name) {
                     self.apply_theme(canon, pal);
                 }
             }
-            Some(SettingsHit::FontDelta(d)) => {
+            SettingsHit::FontDelta(d) => {
                 if d == 0.0 {
                     let initial = self.initial_font_size;
                     self.set_font_size_absolute(initial);
@@ -4049,7 +3942,7 @@ impl App {
                     self.adjust_font_size(d);
                 }
             }
-            Some(SettingsHit::OpacityDelta(d)) => {
+            SettingsHit::OpacityDelta(d) => {
                 if d == 0.0 {
                     let initial = self.initial_opacity;
                     self.opacity = initial;
@@ -4060,14 +3953,14 @@ impl App {
                     self.adjust_opacity(d);
                 }
             }
-            Some(SettingsHit::ToggleBlink) => {
+            SettingsHit::ToggleBlink => {
                 self.cursor_blink = !self.cursor_blink;
                 self.reset_cursor_blink();
             }
-            Some(SettingsHit::ToggleScrollbar) => {
+            SettingsHit::ToggleScrollbar => {
                 self.show_scrollbar = !self.show_scrollbar;
             }
-            Some(SettingsHit::ToggleAutoDetectImages) => {
+            SettingsHit::ToggleAutoDetectImages => {
                 self.image_auto_detect = !self.image_auto_detect;
                 self.propagate_auto_detect_to_panes();
                 // Persist the new value so it survives a restart.
@@ -4078,7 +3971,7 @@ impl App {
                     cb(self.image_auto_detect);
                 }
             }
-            Some(SettingsHit::ToggleHighlight) => {
+            SettingsHit::ToggleHighlight => {
                 // Runtime flip lives in the global highlight engine;
                 // persist `[highlight].enabled` via the callback so it
                 // survives a restart.
@@ -4088,34 +3981,18 @@ impl App {
                     cb(now);
                 }
             }
-            Some(SettingsHit::OpenHelp) => {
+            SettingsHit::OpenHelp => {
                 self.show_settings = false;
                 self.show_help = true;
             }
-            Some(SettingsHit::Close) => {
+            SettingsHit::Close => {
                 self.show_settings = false;
                 self.reset_cursor_blink();
-            }
-            None => {
-                // Click outside any hit zone — but did the click stay
-                // within the overlay rect? If yes, keep it open (user
-                // missed a button); if outside, close it.
-                if let Some(rect) = self.help_rect() {
-                    if !(xf >= rect.left
-                        && xf < rect.left + rect.width
-                        && yf >= rect.top
-                        && yf < rect.top + rect.height)
-                    {
-                        self.show_settings = false;
-                        self.reset_cursor_blink();
-                    }
-                }
             }
         }
         if let Some(state) = self.state.as_ref() {
             state.window.request_redraw();
         }
-        false
     }
 
     /// Background fill + thin top separator for the bottom search
@@ -4153,7 +4030,7 @@ impl App {
     /// owns decorations (no client-side resize) or when the cursor is
     /// nowhere near an edge.
     fn resize_marker_quads(&self) -> Vec<bg::BgQuad> {
-        if self.os_decorations {
+        if self.native_controls() {
             return Vec::new();
         }
         let (x, y) = (self.cursor_pos.x, self.cursor_pos.y);
@@ -4226,13 +4103,20 @@ impl App {
             mix(bg[2], fg[2], 0.35),
         ];
         let mut out = Vec::new();
+        if tab.pane_count() > 1 {
+            if let Some(r) = self.focused_pane_rect() {
+                out.push(bg::BgQuad::from_srgb(
+                    [r.left, r.top - 3.0], [r.width, 3.0], palette::accent(), 0.9,
+                ));
+            }
+        }
         for frame in tab.tree.splits(outer, SPLIT_GAP) {
             match frame.dir {
                 SplitDir::Horizontal => {
                     let x = frame.a_rect.left + frame.a_rect.width;
                     out.push(bg::BgQuad::from_srgb(
-                        [x, frame.a_rect.top],
-                        [SPLIT_GAP, frame.a_rect.height],
+                        [x + SPLIT_GAP * 0.5, frame.a_rect.top],
+                        [1.0, frame.a_rect.height],
                         line,
                         0.85,
                     ));
@@ -4240,8 +4124,8 @@ impl App {
                 SplitDir::Vertical => {
                     let y = frame.a_rect.top + frame.a_rect.height;
                     out.push(bg::BgQuad::from_srgb(
-                        [frame.a_rect.left, y],
-                        [frame.a_rect.width, SPLIT_GAP],
+                        [frame.a_rect.left, y + SPLIT_GAP * 0.5],
+                        [frame.a_rect.width, 1.0],
                         line,
                         0.85,
                     ));
@@ -4251,10 +4135,7 @@ impl App {
         out
     }
 
-    /// Per-frame background quads for the Chrome/Firefox-style tab
-    /// strip: a darker strip behind the whole bar, a slightly lighter
-    /// "chip" per inactive tab, a brighter chip + accent underline for
-    /// the active tab, and a separate chip behind the `≡` hamburger.
+    /// Flat tabs with a top accent on the active tab.
     fn tab_bar_quads(&self) -> Vec<bg::BgQuad> {
         let Some(layout) = self.tab_layout() else { return Vec::new() };
         let rect = layout.tab_strip_rect;
@@ -4297,47 +4178,22 @@ impl App {
             .map(|(i, _)| i);
         let hover_hamburger = self.hamburger_at(hover_x, hover_y);
         let hover_winctl = self.window_control_at(hover_x, hover_y);
-        // Hamburger chip — slightly lighter than the strip. Rounded
-        // corners give it a "button" feel matching the tab chips.
-        let hb_left = rect.left;
-        let hb_width = (layout.hamburger_end - rect.left as f64) as f32;
-        // VSCode-style: shallower insets and smaller corner radius so
-        // chips read as flat rectangles rather than rounded buttons.
-        let chip_inset = (rect.height * 0.08).clamp(1.0, 4.0);
-        let chip_top = rect.top + chip_inset;
-        let chip_h = (rect.height - chip_inset * 2.0).max(2.0);
-        let chip_radius = (chip_h * 0.14).clamp(2.0, 4.0);
-        let hb_chip = [
-            bg[0].saturating_add(8),
-            bg[1].saturating_add(8),
-            bg[2].saturating_add(8),
-        ];
-        out.push(bg::BgQuad::from_srgb_rounded(
-            [hb_left, chip_top],
-            [hb_width, chip_h],
-            hb_chip,
-            (if hover_hamburger { 1.0 } else { 0.85 }) * focus_mul,
-            chip_radius,
-        ));
-        // Per-tab chips. Inactive tabs share a single muted body
-        // color; the active tab gets a brighter body + an accent
-        // underline (3 px) anchored to the chip's bottom edge.
-        let inactive_body = [
-            bg[0].saturating_add(6),
-            bg[1].saturating_add(6),
-            bg[2].saturating_add(8),
-        ];
-        let active_body = [
-            bg[0].saturating_add(22),
-            bg[1].saturating_add(22),
-            bg[2].saturating_add(28),
-        ];
-        // VSCode-style blue accent — #007ACC, the canonical "VS Code
-        // blue" used for the activity bar focus stripe and active-tab
-        // indicator. Falls back to the palette accent under DECSCNM /
-        // explicit `[colors].cursor` overrides for thematic coherence.
-        let active_accent: [u8; 3] = [0, 122, 204];
-        let gap = 2.0_f32; // tiny gap between tab chips
+        let hb_width = HAMBURGER_WIDTH_CELLS as f32 * self.state.as_ref().unwrap().text.cell_width();
+        let chip_top = rect.top;
+        let chip_h = rect.height;
+        let chip_radius = 0.0;
+        if hover_hamburger || self.show_app_menu {
+            out.push(bg::BgQuad::from_srgb([rect.left, chip_top], [hb_width, chip_h],
+                palette::default_fg(), 0.08 * focus_mul));
+        }
+        if rook::enabled() && self.rook_at(hover_x, hover_y) {
+            out.push(bg::BgQuad::from_srgb([rect.left + hb_width, chip_top],
+                [hb_width * 2.0, chip_h], palette::default_fg(), 0.08 * focus_mul));
+        }
+        let inactive_body = palette::default_fg();
+        let active_accent = palette::accent();
+        let active_body = bg;
+        let gap = 1.0_f32;
         // Tab-switch animation progress: 0.0 at start, 1.0 when over.
         // None when no animation is in flight.
         let anim_progress = self.tab_switch_anim.and_then(|a| {
@@ -4411,7 +4267,7 @@ impl App {
             } else if hovered {
                 0.9
             } else {
-                0.75
+                0.015
             };
             out.push(bg::BgQuad::from_srgb_rounded(
                 [chip_left, chip_top],
@@ -4419,6 +4275,9 @@ impl App {
                 body,
                 alpha * focus_mul,
                 chip_radius,
+            ));
+            out.push(bg::BgQuad::from_srgb(
+                [chip_left + chip_width, chip_top], [1., chip_h], palette::default_fg(), 0.1,
             ));
             // Hover highlight on the × close marker. The close zone
             // is two cells wide (`"× "` — glyph + trailing space) but
@@ -4458,15 +4317,13 @@ impl App {
                     }
                 }
             }
-            // Static accent stripe along the TOP of the active tab
-            // (VSCode convention — Chrome uses bottom, VSCode uses
-            // top to signal "this tab is the active editor pane").
+            // Active tab shares its background with the workspace.
             // Suppressed mid-animation; sliding stripe takes over.
             if active && anim_progress.is_none() {
                 let stripe_h = 2.0_f32;
                 out.push(bg::BgQuad::from_srgb(
-                    [chip_left, chip_top],
-                    [chip_width, stripe_h],
+                    [chip_left + chip_radius, chip_top],
+                    [(chip_width - 2.0 * chip_radius).max(0.0), stripe_h],
                     active_accent,
                     focus_mul,
                 ));
@@ -4531,7 +4388,7 @@ impl App {
                     [left as f32, chip_top],
                     [new_tab_w, chip_h],
                     chip,
-                    (if hovered_new_tab { 1.0 } else { 0.7 }) * focus_mul,
+                    (if hovered_new_tab { 1.0 } else { 0.0 }) * focus_mul,
                     chip_radius,
                 ));
                 // Geometric `+`: short horizontal + vertical bars
@@ -4579,8 +4436,8 @@ impl App {
                 let cur_w = lerp(f_w, t_w);
                 let stripe_h = 2.0_f32;
                 out.push(bg::BgQuad::from_srgb(
-                    [cur_left, chip_top],
-                    [cur_w, stripe_h],
+                    [cur_left + chip_radius, chip_top],
+                    [(cur_w - 2.0 * chip_radius).max(0.0), stripe_h],
                     active_accent,
                     1.0,
                 ));
@@ -4591,7 +4448,7 @@ impl App {
         // the same row as the tabs.
         if let Some(state) = self.state.as_ref() {
             let cell_w = state.text.cell_width();
-            if cell_w > 0.0 && !self.os_decorations {
+            if cell_w > 0.0 && !self.native_controls() {
                 let right = rect.left + rect.width;
                 let btn_w = WINDOW_CONTROL_BUTTON_CELLS as f32 * cell_w;
                 let gap_w = WINDOW_CONTROL_GAP_CELLS as f32 * cell_w;
@@ -4671,7 +4528,15 @@ impl App {
             // the active one — Close, Move left/right.
             let _ = idx; // we apply to the active tab post-click after focusing
             self.select_tab(idx);
-            tab_context_items()
+            let mut items = tab_context_items();
+            if self.focused_pane().is_some_and(Pane::disconnected_ssh) {
+                items.insert(0, MenuItem::Action {
+                    label: "Reconnect SSH",
+                    action: AppAction::ReconnectSsh,
+                    enabled: true,
+                });
+            }
+            items
         } else if self.header_rect().is_some_and(|r| {
             let yf = y as f32;
             yf >= r.top && yf < r.top + r.height
@@ -4764,6 +4629,11 @@ impl App {
             palette::default_fg().map(|c| c.saturating_sub(40))
         };
         spans.push((storage.len() - 1, hb_color, self.show_app_menu));
+        if rook::enabled() {
+            storage.push(self.rook.as_ref().map_or("  Rook  ", rook::Panel::header).into());
+            let color = if self.rook_visible() { palette::accent() } else { hb_color };
+            spans.push((storage.len() - 1, color, false));
+        }
         spans
             .into_iter()
             .map(|(idx, color, bold)| (storage[idx].as_str(), color, bold))
@@ -4780,7 +4650,7 @@ impl App {
     ) -> Vec<(&'a str, [u8; 3], bool)> {
         storage.clear();
         let muted = palette::default_fg().map(|c| c.saturating_sub(80));
-        let activity_accent: [u8; 3] = [255, 204, 102]; // warm yellow
+        let activity_accent = palette::accent();
         let mut spans: Vec<(usize, [u8; 3], bool)> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let info = self.tab_label(i, tab);
@@ -4803,7 +4673,7 @@ impl App {
             } else {
                 color
             };
-            spans.push((storage.len() - 1, color, active));
+            spans.push((storage.len() - 1, color, false));
             // OSC 9;4 aggregate badge: pick the most-severe pane's
             // progress, render as one extra coloured span right after
             // the tab label. State 0/None → no badge.
@@ -5042,7 +4912,7 @@ impl App {
             .ok()
             .and_then(|t| t.cwd().map(|s| s.to_string()));
         // OSC-7-less shells (dash, some fish setups) never advertise cwd.
-        // Fall back to `/proc/<pid>/cwd` on Linux so split/new-tab still
+        // Query the shell process on Linux and macOS so split/new-tab still
         // inherits the right directory; without this, every split starts
         // at the process cwd instead of "wherever the user is".
         from_osc7.or_else(|| pid_cwd_fallback(pane.io.process_id()))
@@ -5079,9 +4949,36 @@ impl App {
         self.push_new_tab(pane, cwd.as_deref());
     }
 
+    fn reconnect_ssh(&mut self) {
+        let Some(old) = self.focused_pane().filter(|p| p.disconnected_ssh()) else { return };
+        let uid = old.uid;
+        let pane = match self.spawner.restore_tmux(old.tmux_key.as_deref().unwrap()) {
+            Ok(pane) => pane,
+            Err(e) => {
+                tracing::warn!("SSH reconnect failed: {e}");
+                return;
+            }
+        };
+        let new_uid = pane.uid;
+        let tab = &mut self.tabs[self.active_tab];
+        let Some(slot) = tab.tree.leaf_at_mut(&tab.focus_path) else { return };
+        *slot = pane;
+        self.selection = None;
+        self.paste_confirmation = None;
+        for chat in self.rook.iter_mut().chain(self.rook_background.iter_mut()) {
+            chat.reconnect_pane(uid, new_uid);
+        }
+        self.sync_terminal_size();
+        self.update_title();
+    }
+
     /// Append `pane` as a fresh tab, focus it, and fire `tab.new`. Shared
     /// by the plain and profile new-tab paths.
     fn push_new_tab(&mut self, pane: Pane, cwd: Option<&str>) {
+        self.push_tab_tree(tree::Tree::new(pane), Vec::new(), false, cwd);
+    }
+
+    fn push_tab_tree(&mut self, tree: tree::Tree<Pane>, focus_path: tree::TreePath, zoomed: bool, cwd: Option<&str>) {
         // Remember where the user came from so Ctrl+Shift+Tab toggles
         // back to it. Without this, opening a new tab strands the
         // previous focus until the user manually navigates back.
@@ -5091,9 +4988,9 @@ impl App {
             Some(self.active_tab)
         };
         self.tabs.push(Tab {
-            tree: tree::Tree::new(pane),
-            focus_path: Vec::new(),
-            zoomed: false,
+            tree,
+            focus_path,
+            zoomed,
             custom_title: None,
             unread: false,
             silence_armed: false,
@@ -5547,7 +5444,9 @@ impl App {
                 let dead = paths.iter().enumerate().find(|(_, p)| {
                     tab.tree
                         .leaf_at(p)
-                        .map(|leaf| !leaf.alive.load(Ordering::Relaxed))
+                        // Retain a disconnected managed SSH pane for manual
+                        // reattachment, including the final error screen.
+                        .map(|leaf| leaf.tmux_key.is_none() && !leaf.alive.load(Ordering::Relaxed))
                         .unwrap_or(false)
                 });
                 let Some((dead_idx, path)) = dead else { break };
@@ -6657,6 +6556,10 @@ impl App {
     /// back to a (scrollback or grid) physical row via the same
     /// math `Terminal::visible_row` uses internally.
     fn selection_text(&self) -> Option<String> {
+        self.selection_text_filtered(false)
+    }
+
+    fn selection_text_filtered(&self, mask_hidden: bool) -> Option<String> {
         let sel = self.selection?;
         let tab = self.active_tab()?;
         let pane = tab.pane_at(sel.pane_idx)?;
@@ -6737,7 +6640,11 @@ impl App {
                         if cell.attrs.contains(CellAttrs::WIDE_SPACER) {
                             continue;
                         }
-                        text.push(cell.ch);
+                        text.push(if mask_hidden && cell.attrs.contains(CellAttrs::HIDDEN) {
+                            ' '
+                        } else {
+                            cell.ch
+                        });
                     }
                 }
                 if abs_r < abs_e_row {
@@ -7173,6 +7080,7 @@ impl App {
                     state.window.request_redraw();
                 }
             }
+            AppAction::ReconnectSsh => self.reconnect_ssh(),
             AppAction::RenameTab => self.start_tab_rename(self.active_tab),
             AppAction::SnapWindowLeft => self.snap_window(SnapDir::Left),
             AppAction::SnapWindowRight => self.snap_window(SnapDir::Right),
@@ -7216,11 +7124,9 @@ impl App {
             .clone()
             .or_else(|| tab.focused_pane().map(|p| p.display_title()))
             .unwrap_or_default();
-        let cursor = initial.len();
         self.rename_tab = Some(RenameTabState {
-            tab_idx: idx,
+            target: RenameTarget::Terminal(idx),
             buffer: initial,
-            cursor,
             pristine: true,
         });
         self.reset_cursor_blink();
@@ -7234,15 +7140,17 @@ impl App {
     /// falls back to its auto-derived title.
     fn commit_tab_rename(&mut self) {
         let Some(rt) = self.rename_tab.take() else { return };
-        if let Some(tab) = self.tabs.get_mut(rt.tab_idx) {
-            let trimmed = rt.buffer.trim();
-            tab.custom_title = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-            let payload = tab_title_payload(rt.tab_idx + 1, tab.custom_title.as_deref().unwrap_or(""));
-            self.events.emit("tab.title", &payload);
+        let trimmed = rt.buffer.trim();
+        let title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        match rt.target {
+            RenameTarget::Rook(id) => self.rename_chat(id, title),
+            RenameTarget::Terminal(idx) => {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.custom_title = title;
+                    let payload = tab_title_payload(idx + 1, tab.custom_title.as_deref().unwrap_or(""));
+                    self.events.emit("tab.title", &payload);
+                }
+            }
         }
         self.update_title();
         if let Some(state) = self.state.as_ref() {
@@ -7256,57 +7164,6 @@ impl App {
         if let Some(state) = self.state.as_ref() {
             state.window.request_redraw();
         }
-    }
-
-    /// Build the rename overlay text spans. The caret blinks (driven
-    /// by the same `cursor_blink_anchor` as the pane cursor) and the
-    /// pristine prefill is rendered with a "selection" accent so the
-    /// user sees that typing will replace it.
-    fn rename_spans<'a>(
-        &self,
-        rt: &RenameTabState,
-        storage: &'a mut Vec<String>,
-    ) -> Vec<(&'a str, [u8; 3], bool)> {
-        storage.clear();
-        let mut spans: Vec<(usize, [u8; 3], bool)> = Vec::new();
-        let fg = palette::default_fg();
-        let muted = fg.map(|c| c.saturating_sub(80));
-        let accent: [u8; 3] = [120, 180, 240];
-        let selection: [u8; 3] = [255, 204, 102];
-        storage.push(format!("Rename tab {}\n\n", rt.tab_idx + 1));
-        spans.push((storage.len() - 1, accent, true));
-        storage.push("  > ".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        let blink_on = self.cursor_blink_on();
-        let split = rt.cursor.min(rt.buffer.len());
-        let (left, right) = rt.buffer.split_at(split);
-        if rt.pristine && !rt.buffer.is_empty() {
-            // Whole prefilled buffer rendered in "selection" colour so
-            // the user notices the next keypress will replace it.
-            storage.push(rt.buffer.clone());
-            spans.push((storage.len() - 1, selection, true));
-        } else {
-            storage.push(left.to_string());
-            spans.push((storage.len() - 1, fg, false));
-            // Blinking caret. `▏` when on, single space when off — keeps
-            // the line width stable so right-side text doesn't jitter.
-            storage.push(if blink_on { "▏".to_string() } else { " ".to_string() });
-            spans.push((storage.len() - 1, accent, true));
-            storage.push(right.to_string());
-            spans.push((storage.len() - 1, fg, false));
-        }
-        storage.push("\n\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        storage.push(
-            "  Enter to apply · Esc to cancel · Empty clears the title\n  \
-             ← → Home End move · Ctrl+W word · Ctrl+U clear\n"
-                .to_string(),
-        );
-        spans.push((storage.len() - 1, muted, false));
-        spans
-            .into_iter()
-            .map(|(i, c, b)| (storage[i].as_str(), c, b))
-            .collect()
     }
 
     /// Button hit-test for the Confirm dialog. Clicks outside any
@@ -7725,32 +7582,22 @@ impl App {
         }
     }
 
-    /// Persist the list of tabs (focused pane's cwd per tab) to
-    /// `self.session_path` so `restore_session` can re-spawn them next
-    /// launch. Layout (splits) is not preserved.
-    fn write_session(&self) {
+    /// Persist tabs and split layouts for the next launch.
+    fn write_session(&self, chat_window: Option<&str>) {
         let Some(path) = self.session_path.as_ref() else { return };
         let mut out = String::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             out.push_str("[[tab]]\n");
+            if let Some(window) = chat_window {
+                out.push_str(&format!("chat_key = \"{window}-{i}\"\n"));
+            }
             // Mark the focused tab per-block (not a top-level `active = N`)
             // so multiple windows can append without a key collision — the
             // restore picks the first `active = true`.
             if i == self.active_tab {
                 out.push_str("active = true\n");
             }
-            // Same fallback chain as the live snapshot: OSC 7-reported cwd
-            // first, then `/proc/<pid>/cwd` on Linux for shells (dash, some
-            // fish setups) that don't emit OSC 7. Without this, sessions
-            // restored from such shells would always start in the rterm
-            // process cwd instead of where the user actually was.
-            let focused = tab.focused_pane();
-            let cwd = focused
-                .and_then(|p| p.terminal.lock().ok().and_then(|t| t.cwd().map(String::from)))
-                .or_else(|| focused.and_then(|p| pid_cwd_fallback(p.io.process_id())));
-            if let Some(c) = cwd {
-                out.push_str(&format!("cwd = \"{}\"\n", toml_escape_basic_string(&c)));
-            }
+            tab.write_layout(&mut out);
             if let Some(title) = tab.custom_title.as_ref() {
                 if !title.is_empty() {
                     out.push_str(&format!("title = \"{}\"\n", toml_escape_basic_string(title)));
@@ -8373,10 +8220,6 @@ fn trim_label(s: &str, max: usize) -> String {
 }
 
 
-/// Best-effort cwd lookup for a shell that hasn't sent OSC 7. On Linux we
-/// read `/proc/<pid>/cwd` (a symlink to the directory). On other platforms
-/// the symlink doesn't exist, so we just return `None` and let the caller
-/// stick with no cwd.
 /// Sniff for WSL2 (and earlier WSL1). The kernel release string contains
 /// "microsoft" (case-insensitive) on every WSL flavour Microsoft ships.
 /// Used to default the wgpu backend to GL there — Vulkan via WSL's mesa
@@ -8394,6 +8237,7 @@ fn is_wsl() -> bool {
     }
 }
 
+/// Query the shell process when OSC 7 is unavailable.
 fn pid_cwd_fallback(pid: Option<u32>) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -8403,7 +8247,25 @@ fn pid_cwd_fallback(pid: Option<u32>) -> Option<String> {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let pid = i32::try_from(pid?).ok()?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: proc_pidinfo gets a writable, aligned buffer matching
+        // PROC_PIDVNODEPATHINFO. Only read the C struct on a full result.
+        let info = unsafe {
+            let read = libc::proc_pidinfo(
+                pid, libc::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), size,
+            );
+            if read != size { return None; }
+            info.assume_init()
+        };
+        let bytes: Vec<_> = info.pvi_cdir.vip_path.iter().flatten()
+            .take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8(bytes).ok().filter(|s| s.starts_with('/'))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
@@ -9234,6 +9096,7 @@ mod tests {
             AppAction::CycleThemePrev,
             AppAction::OpenSettings,
             AppAction::RenameTab,
+            AppAction::ReconnectSsh,
             AppAction::SnapWindowLeft,
             AppAction::SnapWindowRight,
             AppAction::SnapWindowTop,
@@ -9307,6 +9170,7 @@ mod tests {
                 AppAction::CycleThemePrev => (),
                 AppAction::OpenSettings => (),
                 AppAction::RenameTab => (),
+                AppAction::ReconnectSsh => (),
                 AppAction::SnapWindowLeft => (),
                 AppAction::SnapWindowRight => (),
                 AppAction::SnapWindowTop => (),
@@ -10109,7 +9973,7 @@ mod tests {
         highlight::set_rules(false, false, vec![]);
     }
 
-    fn test_pane(title: &str) -> Pane {
+    pub(crate) fn test_pane(title: &str) -> Pane {
         struct StubIo;
         impl TerminalIo for StubIo {
             fn write_input(&self, _: &[u8]) {}
@@ -10174,7 +10038,7 @@ mod tests {
         assert_eq!(pane.display_title(), "zsh");
     }
 
-    fn test_tab(tree: tree::Tree<Pane>, focus_path: tree::TreePath) -> Tab {
+    pub(crate) fn test_tab(tree: tree::Tree<Pane>, focus_path: tree::TreePath) -> Tab {
         Tab {
             tree,
             focus_path,

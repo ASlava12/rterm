@@ -5,15 +5,13 @@
 //!
 //! Pure-ish — most methods are `&self` and only touch overlay
 //! state (`self.search`, `self.palette`, `self.show_help`,
-//! `self.context_menu`). `settings_spans` is `&mut self` because
-//! it rebuilds `self.settings_hits` for click hit-testing in the
-//! same pass.
+//! `self.context_menu`).
 
 use std::sync::atomic::Ordering;
 
 use crate::{
     abbreviate_home, palette, AnchoredSpans, App, AppAction, ContextMenu, MenuItem, PaneRect,
-    SettingsHit, WINDOW_CONTROLS_WIDTH_CELLS, WINDOW_CONTROL_CLOSE, WINDOW_CONTROL_GAP_CELLS,
+    WINDOW_CONTROLS_WIDTH_CELLS, WINDOW_CONTROL_CLOSE, WINDOW_CONTROL_GAP_CELLS,
     WINDOW_CONTROL_MAX, WINDOW_CONTROL_MIN,
 };
 
@@ -114,7 +112,7 @@ impl App {
         // Show controls only when we own the OS chrome — otherwise the
         // native title bar provides the same buttons and ours would be
         // visually redundant.
-        if self.os_decorations {
+        if self.native_controls() {
             return None;
         }
         let total_w = WINDOW_CONTROLS_WIDTH_CELLS as f32 * cell_w;
@@ -165,7 +163,7 @@ impl App {
         storage.push(format!(" {}{}", prefix, state.query));
         storage.push(format!(" {}", counter));
         storage.push("[Esc] [Enter:next] [Ctrl+R:regex] [Ctrl+W:word] [Ctrl+U:clear]".to_string());
-        let accent: [u8; 3] = [0, 122, 204];
+        let accent = palette::accent();
         let red: [u8; 3] = [241, 76, 76];
         let muted = palette::default_fg().map(|c| c.saturating_sub(80));
         let dim = palette::default_fg().map(|c| c.saturating_sub(120));
@@ -217,44 +215,42 @@ impl App {
         let rect = self.status_bar_rect()?;
         let tab = self.active_tab()?;
         let pane = tab.focused_pane()?;
-        let cwd = pane
-            .terminal
-            .lock()
-            .ok()
-            .and_then(|t| t.cwd().map(String::from));
-        let cwd_str = cwd
-            .as_deref()
-            .map(abbreviate_home)
-            .unwrap_or_else(|| "~".to_string());
-        let pane_count = tab.pane_count();
-        let pane_idx = tab.focused_index().map(|i| i + 1).unwrap_or(1);
-        let tab_count = self.tabs.len();
-        let shell = pane.display_title();
-        // Layout: " ▸ <shell>   ◉ <cwd>   ⌗ <pane>/<panes>   ▤ <tab>/<tabs> "
-        // Push every string FIRST so no `&str` into `storage` is held
-        // across a later `push` (which could reallocate).
-        storage.push(format!(" ▸ {}", shell));
-        storage.push(format!("   ◉ {}", cwd_str));
-        storage.push(format!("   ⌗ {}/{}", pane_idx, pane_count));
-        storage.push(format!("   ▤ {}/{}", self.active_tab + 1, tab_count));
-        // Broadcast marker — prominent so the user can't forget every
-        // keystroke is going to all panes.
-        if self.broadcast_input {
-            storage.push("   ⇉ BROADCAST".to_string());
-        }
+        let state = self.state.as_ref()?;
+        let cols = (rect.width / state.text.cell_width()) as usize;
+        let (size, cwd) = pane.terminal.lock().ok().map(|t| {
+            (t.size(), t.cwd().map(abbreviate_home).unwrap_or_default())
+        })?;
+        let shell = crate::trim_label(&pane.display_title(), 22);
+        let focus = if self.broadcast_input {
+            "  ⇉ BROADCAST".to_owned()
+        } else if self.rook_focused() {
+            "  ● Rook".to_owned()
+        } else {
+            format!("  ● {shell}")
+        };
+        let index = tab.focused_index().unwrap_or(0) + 1;
+        let details = format!("   {}×{}   {}/{}   {}", size.cols, size.rows, index, tab.pane_count(), cwd);
+        let hint = if cfg!(target_os="macos") && cols >= 64 {
+            if crate::rook::enabled() { "⌘⇧A  Rook     ⌘⇧P  Команды  " }
+            else { "⌘⇧P  Команды  " }
+        } else if cols >= 88 {
+            if crate::rook::enabled() { "Ctrl+Shift+A  Rook     Ctrl+Shift+P  Команды  " }
+            else { "Ctrl+Shift+P  Команды  " }
+        } else { "" };
+        use unicode_width::UnicodeWidthStr;
+        let available = cols.saturating_sub(focus.width()+hint.width()+2);
+        let details = crate::rook::clip(&details, available);
+        let gap = available.saturating_sub(details.width());
+        storage.extend([focus, details, format!("{}{}", " ".repeat(gap), hint)]);
         let fg = palette::default_fg();
-        let dim = fg.map(|c| c.saturating_sub(60));
-        let accent: [u8; 3] = [0, 122, 204];
-        let warn: [u8; 3] = [235, 120, 60];
-        let mut spans = vec![
+        let bg = palette::default_bg();
+        let muted = std::array::from_fn(|i| ((fg[i] as u16*7+bg[i] as u16*3)/10) as u8);
+        let accent = if self.broadcast_input { [245,155,90] } else { palette::accent() };
+        let spans = vec![
             (storage[0].as_str(), accent, true),
-            (storage[1].as_str(), dim, false),
-            (storage[2].as_str(), dim, false),
-            (storage[3].as_str(), dim, false),
+            (storage[1].as_str(), muted, false),
+            (storage[2].as_str(), muted, false),
         ];
-        if self.broadcast_input {
-            spans.push((storage[4].as_str(), warn, true));
-        }
         Some((spans, rect))
     }
 
@@ -506,167 +502,33 @@ impl App {
             .collect()
     }
 
-    /// clicks land on the right action without a second layout pass.
-    pub(crate) fn settings_spans<'a>(
-        &mut self,
-        storage: &'a mut Vec<String>,
-    ) -> Vec<(&'a str, [u8; 3], bool)> {
-        storage.clear();
-        self.settings_hits.clear();
-        let mut spans: Vec<(usize, [u8; 3], bool)> = Vec::new();
-        let fg = palette::default_fg();
-        let muted = fg.map(|c| c.saturating_sub(80));
-        let accent: [u8; 3] = [120, 180, 240];
-        let warm: [u8; 3] = [255, 204, 102];
-
-        // Pixel metrics for the upcoming hit-zone math. Done up front so
-        // every "what row are we on now?" calculation uses the same
-        // origin as the rendered text.
-        let (rect, cell_w, line_h) = match (self.help_rect(), self.state.as_ref()) {
-            (Some(r), Some(s)) => (r, s.text.cell_width(), s.text.line_height()),
-            _ => (PaneRect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }, 0.0, 0.0),
-        };
-        let row_y = |row: usize| rect.top + row as f32 * line_h + 2.0;
-        let col_x = |col: usize| rect.left + col as f32 * cell_w + 4.0;
-        let mut row: usize = 0;
-        let push_hit = |hits: &mut Vec<(PaneRect, SettingsHit)>, row: usize, col: usize, cells: usize, hit: SettingsHit| {
-            if cell_w <= 0.0 || line_h <= 0.0 {
-                return;
-            }
-            hits.push((
-                PaneRect {
-                    left: col_x(col),
-                    top: row_y(row),
-                    width: cell_w * cells as f32,
-                    height: line_h,
-                },
-                hit,
-            ));
-        };
-
-        storage.push("rterm — settings".to_string());
-        spans.push((storage.len() - 1, accent, true));
-        storage.push("\n\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        row += 2;
-
-        // Theme picker — one row per built-in theme, with a radio-like
-        // (•) / ( ) marker. Click anywhere on the row to apply.
-        storage.push("  Theme\n".to_string());
-        spans.push((storage.len() - 1, accent, true));
-        row += 1;
-        for (name, _) in palette::builtin_themes() {
-            let selected = name.eq_ignore_ascii_case(&self.active_theme);
-            let marker = if selected { "(●)" } else { "( )" };
-            let pretty = name.replace('-', " ");
-            storage.push(format!("    {} {}\n", marker, pretty));
-            let color = if selected { warm } else { fg };
-            spans.push((storage.len() - 1, color, selected));
-            // 4 spaces + "(•) " is 8 cells, then up to ~20 for the name.
-            push_hit(&mut self.settings_hits, row, 4, 28, SettingsHit::Theme(name));
-            row += 1;
-        }
-
-        storage.push("\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        row += 1;
-
-        // Font size with [−] [+] [reset] buttons.
-        let font_row = row;
-        storage.push(format!(
-            "  Font size: {:>5.1} pt   [ − ] [ + ] [ reset ]\n",
-            self.font_size
-        ));
-        spans.push((storage.len() - 1, fg, false));
-        // "  Font size:  13.0 pt   " — pre-button text is 24 cells wide.
-        push_hit(&mut self.settings_hits, font_row, 24, 5, SettingsHit::FontDelta(-1.0));
-        push_hit(&mut self.settings_hits, font_row, 30, 5, SettingsHit::FontDelta(1.0));
-        push_hit(&mut self.settings_hits, font_row, 36, 9, SettingsHit::FontDelta(0.0));
-        row += 1;
-
-        let opacity_row = row;
-        storage.push(format!(
-            "  Opacity  :  {:>3} %     [ − ] [ + ] [ reset ]\n",
-            (self.opacity * 100.0).round() as i32
-        ));
-        spans.push((storage.len() - 1, fg, false));
-        push_hit(&mut self.settings_hits, opacity_row, 24, 5, SettingsHit::OpacityDelta(-0.05));
-        push_hit(&mut self.settings_hits, opacity_row, 30, 5, SettingsHit::OpacityDelta(0.05));
-        push_hit(&mut self.settings_hits, opacity_row, 36, 9, SettingsHit::OpacityDelta(0.0));
-        row += 1;
-
-        storage.push("\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        row += 1;
-
-        // Checkboxes — click anywhere on the row toggles.
-        let blink_row = row;
-        let blink_mark = if self.cursor_blink { "[x]" } else { "[ ]" };
-        storage.push(format!("  {} Cursor blink\n", blink_mark));
-        spans.push((storage.len() - 1, fg, false));
-        push_hit(&mut self.settings_hits, blink_row, 2, 22, SettingsHit::ToggleBlink);
-        row += 1;
-
-        let scroll_row = row;
-        let scroll_mark = if self.show_scrollbar { "[x]" } else { "[ ]" };
-        storage.push(format!("  {} Scrollbar\n", scroll_mark));
-        spans.push((storage.len() - 1, fg, false));
-        push_hit(&mut self.settings_hits, scroll_row, 2, 22, SettingsHit::ToggleScrollbar);
-        row += 1;
-
-        let autoimg_row = row;
-        let autoimg_mark = if self.image_auto_detect { "[x]" } else { "[ ]" };
-        storage.push(format!("  {} Auto-detect inline images\n", autoimg_mark));
-        spans.push((storage.len() - 1, fg, false));
-        push_hit(
-            &mut self.settings_hits,
-            autoimg_row,
-            2,
-            32,
-            SettingsHit::ToggleAutoDetectImages,
-        );
-        row += 1;
-
-        let hl_row = row;
-        let hl_mark = if crate::highlight::is_enabled() { "[x]" } else { "[ ]" };
-        storage.push(format!("  {} Syntax highlighting\n", hl_mark));
-        spans.push((storage.len() - 1, fg, false));
-        push_hit(&mut self.settings_hits, hl_row, 2, 24, SettingsHit::ToggleHighlight);
-        row += 1;
-
-        storage.push("\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        row += 1;
-
-        // Footer buttons.
-        let footer_row = row;
-        storage.push("  [ Help ]   [ Close ]\n".to_string());
-        spans.push((storage.len() - 1, accent, false));
-        push_hit(&mut self.settings_hits, footer_row, 2, 8, SettingsHit::OpenHelp);
-        push_hit(&mut self.settings_hits, footer_row, 13, 9, SettingsHit::Close);
-
-        storage.push("\n".to_string());
-        spans.push((storage.len() - 1, fg, false));
-        // Hints — keep the keyboard cheats discoverable.
-        storage.push(
-            "  Keys: T/Shift+T theme · F/Shift+F font · O/Shift+O opacity\n  \
-             0 reset font · 9 reset opacity · B blink · S scrollbar · Y highlight · ? help · Esc close\n"
-                .to_string(),
-        );
-        spans.push((storage.len() - 1, muted, false));
-
-        spans
-            .into_iter()
-            .map(|(i, c, b)| (storage[i].as_str(), c, b))
-            .collect()
-    }
-
     /// Build the help-overlay spans into `storage` and return colored slices.
     pub(crate) fn help_spans<'a>(&self, storage: &'a mut Vec<String>) -> Vec<(&'a str, [u8; 3], bool)> {
         storage.clear();
         const HEADINGS: &[(&str, &[(&str, &str)])] = &[
             ("rterm — keybindings", &[]),
             ("", &[]),
+            #[cfg(target_os = "macos")]
+            ("macOS", &[
+                ("⌘T / ⌘W / ⌘⇧W", "new tab / close pane / close tab"),
+                ("⌘1..9 / ⌘⇧[ ]", "choose tab / previous or next tab"),
+                ("⌘D / ⌘⇧D / ⌘[ ]", "split right / below / switch pane"),
+                ("⌘⇧I / ⌘⇧Enter", "rename tab / zoom pane"),
+                ("⌘A / ⌘C / ⌘V", "select all / copy / paste"),
+                ("⌘F / ⌘G / ⌘⇧G", "find / next / previous"),
+                ("⌘E / ⌘⇧↑ ↓", "find selection / previous or next prompt"),
+                ("⌥⌫ / ⌘⌫ in search", "delete word / clear query"),
+                ("⌘← → / ⌥← →", "line start or end / word left or right"),
+                ("⌘⌫ / ⌥⌫", "erase to line start / delete word"),
+                ("⌘⌦ / ⌥⌦", "erase to line end / delete next word"),
+                ("⌘Z / ⌘⇧V", "undo line edit / paste text"),
+                ("⌘↑ ↓ / ⌘K", "scroll to top or bottom / clear history"),
+                ("⌘+ / ⌘− / ⌘0", "font size up / down / reset"),
+                ("⌘H / ⌘⌥H", "hide rterm / hide others"),
+                ("⌃⌘F / ⌘M / ⌘Q", "fullscreen / minimize / quit"),
+                ("⌘⇧/", "toggle help"),
+                ("⌘, / ⌘⇧P / ⌘⇧A", "settings / palette / Rook"),
+            ]),
             ("Tabs", &[
                 ("Ctrl+Shift+T", "new tab"),
                 ("Ctrl+Shift+W", "close tab"),

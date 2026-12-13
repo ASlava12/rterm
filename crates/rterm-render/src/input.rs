@@ -57,6 +57,9 @@ impl App {
             }
         };
         let step = (base_f * WHEEL_SPEED_MULT).round() as i32;
+        if self.rook_hit(self.cursor_pos.x, self.cursor_pos.y) {
+            return;
+        }
         if step == 0 {
             return;
         }
@@ -454,6 +457,27 @@ impl App {
         if event.state != ElementState::Pressed {
             return false;
         }
+        if self.rook_focused() {
+            if let Some(exit) = self.mac_shortcut(event, true) { return exit; }
+            if self.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
+                && event.physical_key == winit::keyboard::KeyCode::KeyA {
+                if !event.repeat { self.open_rook(); }
+            } else if self.rook_navigation(event) {
+                if event.physical_key == winit::keyboard::KeyCode::Tab {
+                    self.switch_tab(if self.modifiers.shift_key() { -1 } else { 1 });
+                } else if event.physical_key == winit::keyboard::KeyCode::KeyT {
+                    if !event.repeat {
+                        self.new_tab();
+                    }
+                } else {
+                    self.handle_app_shortcut(event);
+                }
+                self.blur_rook();
+                self.refresh_rook();
+                return false;
+            }
+            return false;
+        }
         // Paste-confirmation modal owns the keyboard. It either
         // resolves the paste (Paste / Apply / Cancel) and clears
         // itself, or stays open absorbing every keystroke.
@@ -476,6 +500,7 @@ impl App {
             || self.show_settings
             || self.search.is_some();
         if !modal_overlay_up
+            && !(cfg!(target_os = "macos") && self.modifiers.super_key())
             && self.suggestion_popup.is_some()
             && self.handle_suggestion_popup_key(event)
         {
@@ -483,11 +508,14 @@ impl App {
         }
         // Rename tab overlay owns the keyboard while editing.
         if self.rename_tab.is_some() {
-            return self.handle_rename_key(event);
+            return false;
         }
         // Context menu absorbs all keys until closed.
         if self.context_menu.is_some() {
             return self.handle_context_menu_key(event);
+        }
+        if (self.palette.is_some() || self.search.is_some()) && self.mac_query(event) {
+            return false;
         }
         // Command palette hijacks the keyboard.
         if self.palette.is_some() {
@@ -497,6 +525,13 @@ impl App {
         // scroll keys (↑/↓/PgUp/PgDn/Home/End) to move through the
         // keybinding cheat-sheet when it overflows.
         if self.show_help {
+            if cfg!(target_os = "macos")
+                && self.modifiers == (ModifiersState::SUPER | ModifiersState::SHIFT)
+                && event.physical_key == winit::keyboard::KeyCode::Slash
+            {
+                if !event.repeat { self.dispatch_action(crate::AppAction::ToggleHelp); }
+                return false;
+            }
             if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
                 self.show_help = false;
                 self.help_scroll = 0;
@@ -562,6 +597,12 @@ impl App {
         // adjust live settings; Esc / Ctrl+Shift+, exit. See
         // `handle_settings_key` for the active bindings.
         if self.show_settings {
+            if cfg!(target_os="macos") && self.modifiers.super_key() {
+                if event.physical_key == winit::keyboard::KeyCode::Comma && !event.repeat {
+                    self.show_settings=false;
+                }
+                return false;
+            }
             return self.handle_settings_key(event);
         }
         // Search mode hijacks the keyboard.
@@ -572,6 +613,14 @@ impl App {
         // User-defined bindings take precedence over built-ins.
         if let Some(exit) = self.check_user_bindings(event) {
             return exit;
+        }
+        if let Some(exit) = self.mac_shortcut(event, false) { return exit; }
+        if self.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
+            && event.physical_key == winit::keyboard::KeyCode::KeyA
+            && crate::rook::enabled()
+        {
+            if !event.repeat { self.open_rook(); }
+            return false;
         }
         if let Some(exit) = self.handle_app_shortcut(event) {
             return exit;
@@ -795,145 +844,6 @@ impl App {
         true
     }
 
-    pub(crate) fn handle_rename_key(&mut self, event: &KeyEvent) -> bool {
-        if event.state != ElementState::Pressed {
-            return false;
-        }
-        let ctrl = self.modifiers.contains(ModifiersState::CONTROL);
-        let mut key_consumed = true;
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape) => self.cancel_tab_rename(),
-            Key::Named(NamedKey::Enter) => self.commit_tab_rename(),
-            Key::Named(NamedKey::Backspace) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    if rt.cursor > 0 {
-                        let mut idx = rt.cursor.saturating_sub(1);
-                        while idx > 0 && !rt.buffer.is_char_boundary(idx) {
-                            idx -= 1;
-                        }
-                        rt.buffer.replace_range(idx..rt.cursor, "");
-                        rt.cursor = idx;
-                    }
-                }
-            }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    let mut end = rt.cursor + 1;
-                    while end <= rt.buffer.len() && !rt.buffer.is_char_boundary(end) {
-                        end += 1;
-                    }
-                    if end <= rt.buffer.len() {
-                        rt.buffer.replace_range(rt.cursor..end, "");
-                    }
-                }
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    if rt.cursor > 0 {
-                        let mut idx = rt.cursor.saturating_sub(1);
-                        while idx > 0 && !rt.buffer.is_char_boundary(idx) {
-                            idx -= 1;
-                        }
-                        rt.cursor = idx;
-                    }
-                }
-                self.reset_cursor_blink();
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    let mut idx = rt.cursor + 1;
-                    while idx <= rt.buffer.len() && !rt.buffer.is_char_boundary(idx) {
-                        idx += 1;
-                    }
-                    rt.cursor = idx.min(rt.buffer.len());
-                }
-                self.reset_cursor_blink();
-            }
-            Key::Named(NamedKey::Home) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    rt.cursor = 0;
-                }
-                self.reset_cursor_blink();
-            }
-            Key::Named(NamedKey::End) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    rt.pristine = false;
-                    rt.cursor = rt.buffer.len();
-                }
-                self.reset_cursor_blink();
-            }
-            Key::Character(c) if ctrl => {
-                // Ctrl+letter shortcuts inside the rename overlay.
-                match c.as_str().to_ascii_lowercase().as_str() {
-                    "u" => {
-                        // Ctrl+U: clear the line, matches readline /
-                        // search overlay convention.
-                        if let Some(rt) = self.rename_tab.as_mut() {
-                            rt.buffer.clear();
-                            rt.cursor = 0;
-                            rt.pristine = false;
-                        }
-                    }
-                    "w" => {
-                        // Ctrl+W: delete previous word.
-                        if let Some(rt) = self.rename_tab.as_mut() {
-                            rt.pristine = false;
-                            let bytes = rt.buffer.as_bytes();
-                            let mut idx = rt.cursor;
-                            // Skip trailing whitespace.
-                            while idx > 0
-                                && bytes[idx - 1].is_ascii_whitespace()
-                            {
-                                idx -= 1;
-                            }
-                            // Skip preceding non-whitespace.
-                            while idx > 0
-                                && !bytes[idx - 1].is_ascii_whitespace()
-                            {
-                                idx -= 1;
-                            }
-                            while idx > 0 && !rt.buffer.is_char_boundary(idx) {
-                                idx -= 1;
-                            }
-                            rt.buffer.replace_range(idx..rt.cursor, "");
-                            rt.cursor = idx;
-                        }
-                    }
-                    _ => key_consumed = false,
-                }
-            }
-            Key::Character(c) => {
-                if let Some(rt) = self.rename_tab.as_mut() {
-                    // Pristine → first printable char replaces the
-                    // prefilled title entirely (Chrome/Firefox URL bar
-                    // "select-all on focus" feel without true
-                    // selection).
-                    if rt.pristine {
-                        rt.buffer.clear();
-                        rt.cursor = 0;
-                        rt.pristine = false;
-                    }
-                    let s = c.as_str();
-                    rt.buffer.insert_str(rt.cursor, s);
-                    rt.cursor += s.len();
-                }
-            }
-            _ => key_consumed = false,
-        }
-        if key_consumed {
-            self.reset_cursor_blink();
-        }
-        if let Some(state) = self.state.as_ref() {
-            state.window.request_redraw();
-        }
-        false
-    }
-
     /// Consume a key while the settings overlay is open. Returns `true`
     /// when the window should exit (only via the Quit shortcut delegated
     /// to `handle_app_shortcut`).
@@ -958,6 +868,11 @@ impl App {
         let shift = self.modifiers.contains(ModifiersState::SHIFT);
         if let Key::Character(c) = &event.logical_key {
             match c.as_str().to_ascii_lowercase().as_str() {
+                "r" if crate::rook::enabled() => {
+                    let sides = crate::rook::SIDES;
+                    let next = self.rook_side as usize + if shift { sides.len() - 1 } else { 1 };
+                    self.set_rook_side(sides[next % sides.len()]);
+                }
                 "t" => self.cycle_theme(if shift { -1 } else { 1 }),
                 "f" => self.adjust_font_size(if shift { -1.0 } else { 1.0 }),
                 "0" => {
@@ -1088,7 +1003,9 @@ impl App {
         // aware up/down navigation. Computed before the `&mut` borrow.
         let wrap_cols = self.paste_modal_wrap_cols();
         let Some(modal) = self.paste_confirmation.as_mut() else { return };
-        let ctrl = self.modifiers.contains(ModifiersState::CONTROL);
+        let cmd = cfg!(target_os = "macos") && self.modifiers.super_key();
+        if cmd && matches!(modal.mode, PasteMode::Confirm { .. }) { return; }
+        let ctrl = self.modifiers.control_key() || cmd;
         let shift = self.modifiers.contains(ModifiersState::SHIFT);
         match &mut modal.mode {
             PasteMode::Confirm { selected } => match &event.logical_key {
@@ -1137,7 +1054,19 @@ impl App {
                         modal.clear_selection();
                     }
                 }
-                match &event.logical_key {
+                let key = if cmd {
+                    use winit::keyboard::{KeyCode, PhysicalKey};
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyA) => Key::Character("a".into()),
+                        PhysicalKey::Code(KeyCode::KeyV) => Key::Character("v".into()),
+                        PhysicalKey::Code(KeyCode::KeyX) => Key::Character("x".into()),
+                        PhysicalKey::Code(KeyCode::KeyC) => Key::Character("c".into()),
+                        PhysicalKey::Code(KeyCode::ArrowLeft) => Key::Named(NamedKey::Home),
+                        PhysicalKey::Code(KeyCode::ArrowRight) => Key::Named(NamedKey::End),
+                        _ => return,
+                    }
+                } else { event.logical_key.clone() };
+                match &key {
                     Key::Named(NamedKey::Enter) if ctrl => {
                         // Ctrl+Enter applies the edited buffer.
                         let text = modal.text.clone();
@@ -1423,6 +1352,19 @@ impl App {
     /// to forward that to `event_loop.exit()`.
     #[must_use]
     pub(crate) fn handle_press(&mut self, x: f64, y: f64) -> bool {
+        if self.rook_divider(x, y).is_some() {
+            self.start_rook_drag();
+            return false;
+        }
+        if self.rook_hit(x, y) {
+            self.focus_rook_panel();
+            return false;
+        }
+        if self.rook_at(x, y) {
+            self.open_rook();
+            return false;
+        }
+        self.blur_rook();
         // Open overlays swallow the click — same modality as Esc.
         // Closes the overlay and returns; if the user actually wanted
         // to interact with the underlying content, they click again.
@@ -1430,7 +1372,7 @@ impl App {
             return self.handle_context_menu_press(x, y);
         }
         if self.show_settings {
-            return self.handle_settings_press(x, y);
+            return false;
         }
         if self.show_help {
             self.show_help = false;
@@ -1466,7 +1408,7 @@ impl App {
                 self.handle_paste_confirmation_press(x, y);
                 return false;
             }
-            if !self.os_decorations {
+            if !self.native_controls() {
                 if let Some(dir) = self.window_edge_at(x, y) {
                     if let Some(state) = self.state.as_ref() {
                         let _ = state.window.drag_resize_window(dir);
@@ -1507,7 +1449,7 @@ impl App {
         // Window-edge resize zone — only meaningful when we own the
         // decorations. The OS handles edge resize when its title bar
         // is visible.
-        if !self.os_decorations {
+        if !self.native_controls() {
             if let Some(dir) = self.window_edge_at(x, y) {
                 if let Some(state) = self.state.as_ref() {
                     let _ = state.window.drag_resize_window(dir);

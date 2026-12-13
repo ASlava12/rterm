@@ -1,0 +1,1 @@
+if [[ -n ${ZSH_VERSION-} ]]; then __rterm_start() { builtin printf '\033]133;C\007'; }; __rterm_prompt() { builtin printf '\033]133;D;%d\007\033]133;A\007' "$?"; }; preexec_functions=(__rterm_start ${preexec_functions:#__rterm_start}); precmd_functions=(__rterm_prompt ${precmd_functions:#__rterm_prompt}); fi

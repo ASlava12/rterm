@@ -57,17 +57,24 @@ impl App {
     }
 
     /// Single-row tab strip + window controls at the top of the
-    /// window. Spans the full width minus PAD on each side.
+    /// window, excluding the native titlebar buttons.
     pub(crate) fn header_rect(&self) -> Option<PaneRect> {
         let state = self.state.as_ref()?;
         let w = state.config.width as f32;
-        let header_h = state.text.header_height();
+        // Keep the macOS titlebar controls clear, including on Retina displays.
+        let unified = cfg!(target_os = "macos") && !self.os_decorations;
+        let scale = state.window.scale_factor() as f32;
+        let left = if unified { 82.0 * scale } else { PAD };
         Some(PaneRect {
-            left: PAD,
-            top: PAD,
-            width: (w - 2.0 * PAD).max(0.0),
-            height: header_h,
+            left,
+            top: 0.0,
+            width: (w - left - PAD).max(0.0),
+            height: state.text.header_height().max(30.0 * scale),
         })
+    }
+
+    pub(crate) fn native_controls(&self) -> bool {
+        cfg!(target_os = "macos") || self.os_decorations
     }
 
     /// Bottom-of-window status / search bar rect. Returns `None`
@@ -94,30 +101,20 @@ impl App {
         })
     }
 
-    /// True when the bottom bar should reserve pane space (i.e.
-    /// `outer_rect` shrinks by the bar height). Only the search prompt
-    /// qualifies — it captures keyboard input, so the user expects
-    /// the layout to acknowledge it. The scrollback indicator floats
-    /// on top of pane content without resizing, because grabbing
-    /// pane rows mid-scroll would force a `sync_terminal_size` and
-    /// SIGWINCH on every scroll-step.
+    /// Avoid reflow as the user scrolls. Compact windows only show the
+    /// status strip for search, scrollback and broadcast warnings.
     pub(crate) fn bottom_bar_reserves_space(&self) -> bool {
-        self.search.is_some()
+        self.search.is_some() || self.state.as_ref().is_some_and(|s| {
+            s.config.height as f32 >= s.text.line_height() * 22.0
+        })
     }
 
-    /// True when the bottom bar has any visible content — search
-    /// prompt OR scrollback position indicator. Used by the render
-    /// path to decide whether to paint the bar; layout uses the
-    /// stricter `bottom_bar_reserves_space`.
     pub(crate) fn bottom_bar_has_content(&self) -> bool {
-        // Broadcast mode surfaces the status bar so its "typing to all
-        // panes" marker stays visible the whole time it's active.
-        if self.search.is_some() || self.broadcast_input {
-            return true;
-        }
-        let Some(tab) = self.active_tab() else { return false };
-        let Some(p) = tab.focused_pane() else { return false };
-        p.scroll_offset.load(Ordering::Relaxed) > 0
+        self.bottom_bar_reserves_space() || self.broadcast_input || self.in_scrollback()
+    }
+
+    pub(crate) fn in_scrollback(&self) -> bool {
+        self.focused_pane().is_some_and(|p| p.scroll_offset.load(Ordering::Relaxed) > 0)
     }
 
     /// Help / settings overlay rect. Centered card; width scales with
@@ -139,24 +136,6 @@ impl App {
         };
         let max_w = want_w.min(w - 40.0).max(100.0);
         let max_h = (h - 40.0).max(100.0);
-        if w < max_w + 1.0 || h < max_h + 1.0 {
-            return None;
-        }
-        Some(PaneRect {
-            left: (w - max_w) * 0.5,
-            top: (h - max_h) * 0.5,
-            width: max_w,
-            height: max_h,
-        })
-    }
-
-    /// Rename overlay rect. Smaller than `help_rect` (one input line).
-    pub(crate) fn rename_rect(&self) -> Option<PaneRect> {
-        let state = self.state.as_ref()?;
-        let w = state.config.width as f32;
-        let h = state.config.height as f32;
-        let max_w = 480.0_f32.min(w - 40.0).max(100.0);
-        let max_h = 160.0_f32.min(h - 40.0).max(60.0);
         if w < max_w + 1.0 || h < max_h + 1.0 {
             return None;
         }
@@ -292,10 +271,15 @@ impl App {
     /// the header, with PAD on every edge, shrunk by the bottom-bar
     /// height when the bar reserves space.
     pub(crate) fn outer_rect(&self) -> Option<PaneRect> {
+        let full = self.workspace_rect()?;
+        Some(self.rook_layout().map_or(full, |d| d.terminal))
+    }
+
+    pub(crate) fn workspace_rect(&self) -> Option<PaneRect> {
         let state = self.state.as_ref()?;
         let w = state.config.width as f32;
         let h = state.config.height as f32;
-        let header_h = state.text.header_height();
+        let header_h = self.header_rect()?.height;
         let bar_h = state.text.bottom_bar_height(self.bottom_bar_reserves_space());
         let top = PAD + header_h;
         let bottom_reserved = if bar_h > 0.0 { PAD + bar_h } else { PAD };

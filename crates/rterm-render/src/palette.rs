@@ -240,6 +240,9 @@ pub fn default_fg() -> [u8; 3] {
 pub fn default_bg() -> [u8; 3] {
     palette().default_bg
 }
+pub(crate) fn accent() -> [u8; 3] {
+    if default_bg()[1] > 140 { [0, 99, 92] } else { [104, 221, 193] }
+}
 pub fn cursor_color() -> Option<[u8; 3]> {
     palette().cursor
 }

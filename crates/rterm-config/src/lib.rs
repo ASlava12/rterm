@@ -216,7 +216,7 @@ impl Default for GuakeConfig {
 /// Live appearance preferences (theme name + future visual prefs). Kept
 /// separate from `[colors]` so users can pick a built-in theme by name
 /// without enumerating 16 palette slots.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     /// Canonical built-in theme name (`default`, `dracula`, `nord`, …).
@@ -225,6 +225,15 @@ pub struct AppearanceConfig {
     /// Writeable by the cycle-theme action so the user's pick survives
     /// across restarts.
     pub theme: String,
+    /// Preferred position of the optional Rook panel.
+    pub rook_dock: String,
+    pub rook_policy: String,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { theme: String::new(), rook_dock: "left".into(), rook_policy: "assist".into() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,11 +246,11 @@ pub struct TerminalConfig {
     /// `$XDG_CACHE_HOME/rterm/scrollback-<ts>.txt` automatically on exit
     /// (mirrors the manual `save_scrollback` action).
     pub save_scrollback_on_exit: bool,
-    /// When true, write each tab's focused-pane cwd to
-    /// `$XDG_CACHE_HOME/rterm/session.toml` on exit and restore the same
-    /// list on the next startup. Layouts (splits) are not preserved — each
-    /// saved tab restores as a single pane.
+    /// On clean exit, save tab titles, pane layouts, working directories
+    /// and managed SSH reconnect keys for the next launch.
     pub restore_session: bool,
+    /// Save Rook conversations and drafts locally between clean restarts.
+    pub restore_rook_chats: bool,
     /// When true, any new shell output snaps the focused pane's view back
     /// to live (`scroll_offset = 0`), overriding the default behaviour of
     /// keeping the user anchored to the line they were reading. Useful for
@@ -291,6 +300,7 @@ impl Default for TerminalConfig {
             scrollback: 10_000,
             save_scrollback_on_exit: false,
             restore_session: false,
+            restore_rook_chats: false,
             scroll_on_output: false,
             cursor_blink: true,
             show_scrollbar: true,
@@ -396,6 +406,8 @@ pub struct ProfileConfig {
     pub program: Option<String>,
     /// Arguments for `program` (e.g. `["user@host"]` for an SSH profile).
     pub args: Vec<String>,
+    /// Opt in to a persistent tmux session on an SSH server.
+    pub ssh_tmux: Option<String>,
     /// Working directory to start in. `~` is expanded by the app.
     pub cwd: Option<String>,
     /// Extra environment variables (additive, like `[shell] env`).
@@ -422,11 +434,8 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub opacity: f32,
-    /// Whether the platform's window manager draws the title bar and
-    /// borders. `false` (default) makes rterm own the entire window
-    /// chrome — matches the Chrome/Firefox look. Set `true` to fall
-    /// back to native decorations on tiling WMs or when the in-app
-    /// drag/resize affordances feel off.
+    /// Request a separate system title bar. The default integrates the
+    /// tab strip with native macOS buttons or client-side controls elsewhere.
     pub os_decorations: bool,
 }
 

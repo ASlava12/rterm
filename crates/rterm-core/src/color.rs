@@ -42,12 +42,12 @@ impl NamedColor {
 /// `printf '\e]111\a'` reliably reverts to whatever the renderer also
 /// draws as "Default" — drift between the two used to be possible when
 /// the constants were hand-duplicated in each crate.
-pub const DEFAULT_FG: [u8; 3] = [220, 220, 220];
+pub const DEFAULT_FG: [u8; 3] = [220, 229, 239];
 
 /// Factory default background RGB; see [`DEFAULT_FG`] for the
 /// cross-crate linkage. The matching OSC 112 reset path lives in
 /// `terminal.rs`.
-pub const DEFAULT_BG: [u8; 3] = [10, 12, 18];
+pub const DEFAULT_BG: [u8; 3] = [17, 22, 32];
 
 /// Built-in 16-colour palette (8 normal + 8 bright).
 ///
@@ -57,20 +57,20 @@ pub const DEFAULT_BG: [u8; 3] = [10, 12, 18];
 /// shipped — pinning the colours here keeps every consumer in
 /// agreement.
 pub const DEFAULT_NAMED_PALETTE: [[u8; 3]; 16] = [
-    [0, 0, 0],
-    [205, 49, 49],
-    [13, 188, 121],
-    [229, 229, 16],
-    [36, 114, 200],
-    [188, 63, 188],
-    [17, 168, 205],
-    [229, 229, 229],
-    [102, 102, 102],
-    [241, 76, 76],
-    [35, 209, 139],
-    [245, 245, 67],
-    [59, 142, 234],
-    [214, 112, 214],
-    [41, 184, 219],
-    [255, 255, 255],
+    [11, 15, 23],
+    [247, 126, 141],
+    [104, 221, 193],
+    [236, 193, 113],
+    [123, 176, 255],
+    [192, 154, 244],
+    [105, 208, 235],
+    [203, 214, 230],
+    [118, 135, 159],
+    [255, 157, 165],
+    [144, 236, 204],
+    [255, 218, 147],
+    [160, 202, 255],
+    [218, 181, 255],
+    [157, 232, 249],
+    [245, 249, 255],
 ];

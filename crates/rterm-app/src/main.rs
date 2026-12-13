@@ -34,6 +34,7 @@ use rterm_render::palette::Palette;
 use rterm_render::{EventSink, Pane, PaneSpawner, SharedTerminal, TerminalIo, UserBinding};
 
 mod icon;
+mod mux;
 mod update_check;
 
 struct PtyAdapter(PtyControl);
@@ -81,7 +82,7 @@ impl PaneSpawner for GuiSpawner {
     }
 
     fn spawn_pane(&self, cwd: Option<&str>) -> Result<Pane> {
-        self.spawn_with_profile(cwd, self.active_profile.as_ref())
+        self.spawn_with_profile(cwd, self.active_profile.as_ref(), false)
     }
 
     fn spawn_pane_with_profile(&self, cwd: Option<&str>, profile: &str) -> Result<Pane> {
@@ -91,7 +92,14 @@ impl PaneSpawner for GuiSpawner {
         if self.config.profile(profile).is_none() {
             tracing::warn!(profile, "unknown profile; using default");
         }
-        self.spawn_with_profile(cwd, resolved)
+        self.spawn_with_profile(cwd, resolved, false)
+    }
+
+    fn restore_tmux(&self, key: &str) -> Result<Pane> {
+        let profile = self.config.profiles.iter()
+            .find(|p| mux::key(p).as_deref() == Some(key))
+            .context("SSH profile removed or changed")?;
+        self.spawn_with_profile(None, Some(profile), true)
     }
 }
 
@@ -100,6 +108,7 @@ impl GuiSpawner {
         &self,
         cwd: Option<&str>,
         profile: Option<&rterm_config::ProfileConfig>,
+        attach_only: bool,
     ) -> Result<Pane> {
         // Start with a generous default; the renderer will resize to fit on
         // first sync_terminal_size pass.
@@ -155,12 +164,24 @@ impl GuiSpawner {
 
         // The profile (launch `--profile` or a palette pick) overrides
         // the command when it names one; otherwise the default `[shell]`.
-        let (program, args) = match profile.and_then(|p| p.program.as_deref()) {
+        let (program, mut args) = match profile.and_then(|p| p.program.as_deref()) {
             Some(prog) => (
                 prog.to_string(),
                 profile.map(|p| p.args.clone()).unwrap_or_default(),
             ),
             None => resolve_shell(&self.config),
+        };
+        let tmux_key = profile.and_then(mux::key);
+        let mut route = None;
+        let cwd = if let Some(p) = profile.filter(|p| p.ssh_tmux.is_some()) {
+            args = mux::command(p, attach_only)?;
+            route = rterm_render::TmuxRoute::new(&program, &p.args, p.ssh_tmux.as_deref().unwrap());
+            if let Some(link) = &route {
+                link.bind(args.last_mut().unwrap());
+            }
+            None
+        } else {
+            cwd
         };
         // Caller-supplied cwd (splits inherit the focused pane's dir) wins;
         // else the profile's cwd, with `~` expanded to $HOME.
@@ -211,7 +232,7 @@ impl GuiSpawner {
         let history_context = profile
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "*".to_string());
-        Ok(Pane::new(
+        let mut pane = Pane::new(
             terminal,
             io,
             program,
@@ -222,7 +243,13 @@ impl GuiSpawner {
             self.history.clone(),
             history_context,
             self.config.history.redact_pasted,
-        ))
+        );
+        if let Some(link) = &mut route {
+            link.environment(env_extra, effective_cwd);
+        }
+        pane.tmux_route = route;
+        pane.tmux_key = tmux_key;
+        Ok(pane)
     }
 }
 
@@ -1176,6 +1203,7 @@ fn main() -> Result<()> {
                                 "name": p.name,
                                 "program": p.program,
                                 "args": p.args,
+                                "ssh_tmux": p.ssh_tmux,
                                 "cwd": p.cwd,
                                 "theme": p.theme,
                             })
@@ -1194,7 +1222,8 @@ fn main() -> Result<()> {
                             None => "(default shell)".to_string(),
                         };
                         let theme = p.theme.as_deref().unwrap_or("-");
-                        println!("{:<20} {:<32} theme={}", p.name, cmd, theme);
+                        let mux = p.ssh_tmux.as_ref().map(|name| format!(" tmux={name}")).unwrap_or_default();
+                        println!("{:<20} {:<32} theme={}{mux}", p.name, cmd, theme);
                     }
                 }
                 return Ok(());
@@ -2099,6 +2128,31 @@ fn run_gui(
         active_theme: initial_theme,
         profile_names: config.profiles.iter().map(|p| p.name.clone()).collect(),
         on_theme_change,
+        rook_dock: std::env::var("RTERM_ROOK_DOCK")
+            .unwrap_or_else(|_| config.appearance.rook_dock.clone()),
+        restore_rook_chats: config.terminal.restore_rook_chats,
+        on_rook_history_change: config_path.clone().map(|path| {
+            Arc::new(move |enabled: bool| {
+                if let Err(e) = persist_rook_history_to_config(&path, enabled) {
+                    tracing::warn!(error = %e, "failed to persist Rook history preference");
+                }
+            }) as rterm_render::RookHistoryCallback
+        }),
+        rook_policy: config.appearance.rook_policy.clone(),
+        on_rook_policy_change: config_path.clone().map(|path| {
+            Arc::new(move |name: &str| {
+                if let Err(e) = persist_rook_policy_to_config(&path, name) {
+                    tracing::warn!(error = %e, "failed to persist Rook policy");
+                }
+            }) as rterm_render::RookDockCallback
+        }),
+        on_rook_dock_change: config_path.clone().map(|path| {
+            Arc::new(move |name: &str| {
+                if let Err(e) = persist_rook_dock_to_config(&path, name) {
+                    tracing::warn!(error = %e, "failed to persist Rook panel position");
+                }
+            }) as rterm_render::RookDockCallback
+        }),
         on_image_auto_detect_change,
         on_highlight_change,
         os_decorations: config.window.os_decorations,
@@ -2262,6 +2316,30 @@ fn persist_highlight_enabled_to_config(
 /// Rewrite `[appearance].theme` in the user's `config.toml` via
 /// [`persist_config_value`] (comment-preserving, atomic, refuses to
 /// clobber an unparseable file).
+fn persist_rook_dock_to_config(path: &std::path::Path, name: &str) -> Result<()> {
+    persist_config_value(path, "appearance", "rook_dock", toml_edit::Value::from(name), || {
+        let mut cfg = Config::default();
+        cfg.appearance.rook_dock = name.to_string();
+        toml::to_string_pretty(&cfg).context("serialize config")
+    })
+}
+
+fn persist_rook_history_to_config(path: &std::path::Path, enabled: bool) -> Result<()> {
+    persist_config_value(path, "terminal", "restore_rook_chats", toml_edit::Value::from(enabled), || {
+        let mut cfg = Config::default();
+        cfg.terminal.restore_rook_chats = enabled;
+        toml::to_string_pretty(&cfg).context("serialize config")
+    })
+}
+
+fn persist_rook_policy_to_config(path: &std::path::Path, name: &str) -> Result<()> {
+    persist_config_value(path, "appearance", "rook_policy", toml_edit::Value::from(name), || {
+        let mut cfg = Config::default();
+        cfg.appearance.rook_policy = name.to_string();
+        toml::to_string_pretty(&cfg).context("serialize config")
+    })
+}
+
 fn persist_theme_to_config(path: &std::path::Path, name: &str) -> Result<()> {
     persist_config_value(
         path,
@@ -2282,7 +2360,7 @@ fn persist_theme_to_config(path: &std::path::Path, name: &str) -> Result<()> {
 /// file could otherwise ask us to spawn thousands of PTYs at startup;
 /// 256 is well past what anyone reasonably keeps open but small enough
 /// to make an accidental DoS impossible. Exported for tests.
-const MAX_RESTORE_TABS: usize = 256;
+const MAX_RESTORE_TABS: usize = rterm_render::MAX_SESSION_PANES;
 
 #[derive(serde::Deserialize, Default)]
 struct SavedSession {
@@ -2296,6 +2374,9 @@ struct SavedSession {
 
 #[derive(serde::Deserialize)]
 struct SavedTab {
+    layout_v1: Option<String>,
+    tmux_key: Option<String>,
+    chat_key: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
     #[serde(default)]
@@ -2344,6 +2425,9 @@ fn parse_session(body: &str) -> Option<(Vec<rterm_render::RestoredTab>, Option<u
         .into_iter()
         .take(MAX_RESTORE_TABS)
         .map(|t| rterm_render::RestoredTab {
+            layout_v1: t.layout_v1,
+            chat_key: t.chat_key,
+            tmux_key: t.tmux_key,
             cwd: t.cwd,
             title: t.title,
         })
@@ -2721,14 +2805,15 @@ fn run_smoke(_config: &Config) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    // Reader thread may have exited via EOF (Disconnected branch) or
-    // we may have broken without seeing the exit status above. Try one
-    // more time so the smoke summary reflects the real exit code when
-    // the shell finished cleanly.
-    if exit_status.is_none() {
-        if let Ok(Some(s)) = pty.try_wait() {
-            exit_status = Some(s);
+    // EOF can arrive a few milliseconds before the kernel exposes the
+    // exit status. Reuse the smoke deadline rather than reporting a false
+    // timeout or killing a shell that is already exiting.
+    while exit_status.is_none() {
+        exit_status = pty.try_wait()?;
+        if exit_status.is_some() || Instant::now() >= deadline {
+            break;
         }
+        thread::sleep(Duration::from_millis(5));
     }
     let _ = pty.kill();
     // Bounded join: on Windows/ConPTY the master reader can stay
@@ -3749,6 +3834,26 @@ mod tests {
         assert!(Config::load_from(&path).unwrap().highlight.enabled);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rook_dock_defaults_left_and_preserves_existing_theme() {
+        let path = std::env::temp_dir().join(format!("rterm-dock-{}.toml", std::process::id()));
+        std::fs::write(&path, "[appearance]\ntheme = 'nord'\n").unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().appearance.rook_dock, "left");
+        assert!(!Config::load_from(&path).unwrap().terminal.restore_rook_chats);
+        super::persist_rook_history_to_config(&path, true).unwrap();
+        super::persist_rook_dock_to_config(&path, "bottom").unwrap();
+        assert!(Config::load_from(&path).unwrap().terminal.restore_rook_chats);
+        let appearance = Config::load_from(&path).unwrap().appearance;
+        assert_eq!(appearance.rook_dock, "bottom");
+        assert_eq!(appearance.rook_policy, "assist");
+        super::persist_rook_policy_to_config(&path, "autonomous").unwrap();
+        let appearance = Config::load_from(&path).unwrap().appearance;
+        assert_eq!(appearance.rook_policy, "autonomous");
+        assert_eq!(appearance.rook_dock, "bottom");
+        assert_eq!(appearance.theme, "nord");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

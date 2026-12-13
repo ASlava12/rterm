@@ -51,7 +51,7 @@ RUST_BACKTRACE = "1"
 |------|-----|--------------|---------------------|----------|
 | `scrollback` | int | `10000` | `0 .. usize::MAX` (рекомендуется ≤ `100_000`) | Сколько строк хранить в скроллбэке каждой панели. `0` отключает скроллбэк целиком. Память ≈ `lines × cols × 16` байт. |
 | `save_scrollback_on_exit` | bool | `false` | `true` / `false` | На выходе дамп скроллбэка фокусной панели в `$XDG_CACHE_HOME/rterm/scrollback-<ts>.txt`. Эквивалент действия `save_scrollback`. |
-| `restore_session` | bool | `false` | `true` / `false` | На выходе сохранять список вкладок (одна cwd на вкладку) в `$XDG_CACHE_HOME/rterm/session.toml` и восстанавливать на следующем старте. Сплиты не сохраняются. |
+| `restore_session` | bool | `false` | `true` / `false` | При выходе сохранять вкладки, разделение панелей, пропорции, фокус, масштаб и рабочие каталоги в `$XDG_CACHE_HOME/rterm/session.toml`. При запуске восстанавливается до 256 панелей. |
 | `scroll_on_output` | bool | `false` | `true` / `false` | Любой новый вывод сбрасывает `scroll_offset = 0` (поведение «tail»). По умолчанию rterm не дёргает скролл, пока пользователь читает старую строку. |
 | `cursor_blink` | bool | `true` | `true` / `false` | Главный переключатель мигания курсора. `false` отрисовывает курсор без мигания, что бы ни просил шелл через DECSCUSR. |
 | `show_scrollbar` | bool | `true` | `true` / `false` | Тонкий индикатор скролла справа. `false` прячет его полностью. |

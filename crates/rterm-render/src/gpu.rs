@@ -21,6 +21,7 @@ use crate::{
 
 pub struct GpuState {
     pub text: TextLayer,
+    gui: Option<Gui>,
     bg: BgLayer,
     /// Inline-image pipeline. Owned alongside `bg` / `text`, drawn
     /// between the bg-quad pass and the overlay pass so images sit
@@ -308,6 +309,7 @@ impl GpuState {
         let clear_color = wgpu::Color { r, g, b, a };
 
         Ok(Self {
+            gui: None,
             surface,
             device,
             queue,
@@ -591,6 +593,11 @@ impl GpuState {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rterm-encoder") });
+        let mut gui = self.gui.as_mut().filter(|gui| !gui.jobs.is_empty());
+        if let Some(gui) = gui.as_deref_mut() {
+            let buffers = gui.renderer.update_buffers(&self.device, &self.queue, &mut encoder, &gui.jobs, &gui.screen);
+            if !buffers.is_empty() { self.queue.submit(buffers); }
+        }
         {
             // For a brief bell flash, lift the clear color a touch so the
             // bell registers even on a fully-painted screen (see
@@ -639,6 +646,17 @@ impl GpuState {
             if let Err(e) = self.text.render_main(&mut pass) {
                 tracing::warn!("text render main failed: {e:#}");
             }
+            if let Some(gui) = gui {
+                gui.renderer.render(&mut pass.forget_lifetime(), &gui.jobs, &gui.screen);
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rterm-overlays"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+                });
+            }
             self.bg.draw_overlay(&mut pass);
             if let Err(e) = self.text.render_overlay(&mut pass) {
                 tracing::warn!("text render overlay failed: {e:#}");
@@ -647,5 +665,111 @@ impl GpuState {
         self.queue.submit(Some(encoder.finish()));
         output.present();
         Ok(())
+    }
+}
+
+// The terminal and egui share a surface. Allocate the widget renderer only
+// when a panel is actually opened, and keep its editing state across hides.
+struct Gui {
+    input: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    jobs: Vec<egui::ClippedPrimitive>,
+    screen: egui_wgpu::ScreenDescriptor,
+    free: Vec<egui::TextureId>,
+    deadline: Option<Instant>,
+    cursor: winit::window::CursorIcon,
+}
+
+impl GpuState {
+    fn gui(&mut self) -> &mut Gui {
+        self.gui.get_or_insert_with(|| {
+            let context = egui::Context::default();
+            context.options_mut(|options| options.zoom_with_keyboard = false);
+            let scale = self.window.scale_factor() as f32;
+            Gui {
+                input: egui_winit::State::new(context, egui::ViewportId::ROOT,
+                    self.window.as_ref(), Some(scale), None, Some(self.device.limits().max_texture_dimension_2d as usize)),
+                renderer: egui_wgpu::Renderer::new(&self.device, self.config.format, None, 1, false),
+                jobs: Vec::new(), free: Vec::new(), deadline: None,
+                cursor: winit::window::CursorIcon::Default,
+                screen: egui_wgpu::ScreenDescriptor { size_in_pixels: [0;2], pixels_per_point: scale },
+            }
+        })
+    }
+
+    pub(crate) fn gui_event(&mut self, event: &winit::event::WindowEvent, modifiers: winit::keyboard::ModifiersState) {
+        let window = self.window.clone();
+        let gui = self.gui();
+        let mac = cfg!(target_os = "macos");
+        gui.input.egui_input_mut().modifiers = egui::Modifiers {
+            alt: modifiers.alt_key(), ctrl: modifiers.control_key(), shift: modifiers.shift_key(),
+            mac_cmd: mac && modifiers.super_key(),
+            command: if mac { modifiers.super_key() } else { modifiers.control_key() },
+        };
+        let _ = gui.input.on_window_event(&window, event);
+    }
+
+    pub(crate) fn gui_deadline(&self) -> Option<Instant> {
+        self.gui.as_ref()?.deadline
+    }
+
+    pub(crate) fn gui_cursor(&self) -> winit::window::CursorIcon {
+        self.gui.as_ref().map_or(winit::window::CursorIcon::Default, |g| g.cursor)
+    }
+
+    pub(crate) fn hide_gui(&mut self) {
+        if let Some(gui) = &mut self.gui {
+            gui.jobs.clear();
+            gui.deadline = None;
+            gui.input.egui_input_mut().events.clear();
+        }
+    }
+
+    pub(crate) fn gui_frame(&mut self, focused: bool, mut draw: impl FnMut(&egui::Context)) {
+        let window = self.window.clone();
+        let gui = self.gui();
+        let mut raw = gui.input.take_egui_input(&window);
+        // Lazy widget initialization can miss the initial Focused(true) event.
+        raw.focused = focused;
+        let ctx = gui.input.egui_ctx().clone();
+        let [r, g, b] = palette::default_bg().map(u32::from);
+        ctx.set_theme(if r * 3 + g * 6 + b > 1280 { egui::Theme::Light } else { egui::Theme::Dark });
+        let [r, g, b] = palette::accent();
+        let accent = egui::Color32::from_rgb(r, g, b);
+        ctx.style_mut(|style| {
+            style.visuals.selection.bg_fill = accent.gamma_multiply(0.25);
+            style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+            style.interaction.selectable_labels = false;
+        });
+        let out = ctx.run(raw, &mut draw);
+        gui.deadline = out.viewport_output.get(&egui::ViewportId::ROOT)
+            .and_then(|v| Instant::now().checked_add(v.repaint_delay));
+        let platform = out.platform_output;
+        // The terminal owns the system cursor and keeps IME enabled for the shell.
+        gui.cursor = match platform.cursor_icon {
+            egui::CursorIcon::Text => winit::window::CursorIcon::Text,
+            egui::CursorIcon::PointingHand => winit::window::CursorIcon::Pointer,
+            _ => winit::window::CursorIcon::Default,
+        };
+        if !platform.copied_text.is_empty() {
+            gui.input.set_clipboard_text(platform.copied_text);
+        }
+        let scale = out.pixels_per_point;
+        if let Some(ime) = platform.ime {
+            let r = ime.cursor_rect * scale;
+            window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(r.left(), r.top()),
+                winit::dpi::PhysicalSize::new(r.width().max(1.), r.height()));
+        }
+        gui.jobs = ctx.tessellate(out.shapes, scale);
+        let gui = self.gui.as_mut().unwrap();
+        gui.screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height], pixels_per_point: scale,
+        };
+        for id in gui.free.drain(..) { gui.renderer.free_texture(&id); }
+        for (id, delta) in &out.textures_delta.set {
+            gui.renderer.update_texture(&self.device, &self.queue, *id, delta);
+        }
+        gui.free = out.textures_delta.free;
     }
 }

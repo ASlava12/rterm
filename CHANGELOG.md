@@ -5,7 +5,13 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
-## [0.0.13] — unreleased
+## [0.0.13] — 2026-12-13
+
+- Added an optional Rook dock with independent chats, permission modes, tool progress, screen queries and verified terminal actions.
+- Added local and SSH project sessions, review and rollback, recoverable background tasks, agent teams and a loopback browser companion.
+- Improved macOS shortcuts, terminal tabs, split pane restoration and tmux navigation.
+- Terminal use remains independent of Rook. For agent features, install Rook 0.23.0 and the matching rookd.
+
 
 The largest batch since the initial MVP: three headline graphics/input
 features, a profiles/SSH manager, a macOS global hotkey, and a wave of

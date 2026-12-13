@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rook · rterm</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="row"><strong><span>›_</span> Rook</strong><small id="mode"></small><small id="life"></small></div></header>
+<main>
+<section id="chat" aria-label="Последние сообщения"></section>
+<details id="activity" hidden open><summary>Действия</summary><ul id="tools"></ul></details>
+</main>
+<footer><div class="wrap">
+<div class="row"><output id="status">Подключение…</output><button type="button" id="stop" hidden>Остановить</button></div>
+<p id="error" role="alert"></p>
+<form hidden><textarea rows="2" placeholder="Напишите агенту…" aria-label="Запрос" maxlength="8192"></textarea><button type="submit" disabled aria-label="Отправить">↑</button></form>
+</div></footer>
+</body></html>

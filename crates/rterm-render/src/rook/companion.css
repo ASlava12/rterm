@@ -1,0 +1,29 @@
+:root{color-scheme:dark;--bg:#10151e;--line:#2a3542;--mint:#69dfc4;--dim:#aab8ca;font:16px/1.5 system-ui,sans-serif;color:#e5eaf2;background:var(--bg)}
+*{box-sizing:border-box}
+body{margin:0;display:flex;flex-direction:column;min-height:100dvh}
+header,footer{position:sticky;background:#131a24;z-index:1}
+header{top:0;border-bottom:1px solid var(--line)}
+footer{bottom:0;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+main,header .row,.wrap{width:min(100%,760px);margin:auto;padding:14px 20px}
+main{flex:1;padding-block:22px}
+.row{display:flex;align-items:center;gap:14px}
+strong{font-size:19px}strong span{color:var(--mint);font:700 19px monospace}
+small,summary,output{color:var(--dim);font-size:14px}
+#life,#stop{margin-left:auto}
+#mode{color:var(--mint);border:1px solid #295049;padding:1px 9px;border-radius:20px}
+#mode:empty,#error:empty{display:none}
+#chat p{margin:0 0 22px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+#chat .ask{margin-left:auto;width:fit-content;max-width:90%;padding:11px 16px;background:#1c3337;border-radius:16px 16px 3px 16px}
+.answer::before{content:'Rook';font-size:13px;font-weight:600;display:block;margin-bottom:4px;color:var(--mint)}
+details{border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+summary{cursor:pointer}
+ul{list-style:none;padding:0;margin:6px 0 0}
+li{display:flex;gap:10px;overflow-wrap:anywhere;font-size:14px;padding-block:5px}
+li span{margin-left:auto;white-space:nowrap;color:var(--mint)}
+li .failed,#error,#stop{color:#ffb08d}
+form:not([hidden]){display:flex;align-items:flex-end;gap:8px;margin-top:12px;background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:8px}
+form:focus-within{border-color:var(--mint)}
+textarea{font:inherit;width:100%;border:0;resize:vertical;max-height:30dvh;padding:5px;background:none;outline:none}
+button{color:#0e2022;background:var(--mint);border-radius:10px;font:600 22px system-ui;border:0;min-height:42px;min-width:42px;cursor:pointer}
+#stop{background:#35282a;font-size:14px;padding:0 12px}
+button:disabled{opacity:.42;cursor:default}

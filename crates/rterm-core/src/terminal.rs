@@ -68,6 +68,28 @@ fn utf8_prefix(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+// The latest primary-screen command only. Positions refer to rendered
+// rows, not a byte transcript. Invalidate ambiguous ranges on reflow.
+#[derive(Debug, Clone, Copy)]
+struct OutputRange {
+    started: std::time::Instant,
+    first: usize,
+    end: Option<(std::time::Instant, usize)>,
+}
+
+fn shift_output(range: &mut Option<OutputRange>, dropped: usize) {
+    if let Some(span) = range {
+        if span.first < dropped {
+            *range = None;
+            return;
+        }
+        span.first -= dropped;
+        if let Some((_, end)) = &mut span.end {
+            *end -= dropped;
+        }
+    }
+}
+
 /// Drop every mark whose logical line index lived inside the first
 /// `dropped` lines of scrollback, then shift the survivors down by the
 /// same amount. Used whenever the scrollback ring shrinks (manual
@@ -337,6 +359,7 @@ pub struct Terminal {
     /// When OSC 133;C fires we capture `Instant::now` so the next D can
     /// compute the elapsed run time. Cleared on use (so consecutive D's
     /// without a fresh C produce `duration_ms = None`).
+    output_range: Option<OutputRange>,
     last_command_start: Option<std::time::Instant>,
     /// Reply strings the terminal needs to write back to the shell — e.g.
     /// the OSC 10 / 11 colour-query responses. Drained by the App.
@@ -704,7 +727,12 @@ pub enum PaletteUpdate {
 /// `pane.command_finish` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandFinish {
+    /// Historical plugin value. Missing and malformed codes map to zero.
     pub exit_code: i32,
+    /// Whether the shell actually supplied a valid integer.
+    pub code_reported: bool,
+    /// Receipt time of the marker, before the next renderer drain.
+    pub received: std::time::Instant,
     /// Milliseconds between the most recent `OSC 133 ; C` and this `;D`.
     /// `None` if no matching `;C` was seen in the same command cycle
     /// (shell forgot to emit one, or the marks came in the wrong order).
@@ -778,10 +806,11 @@ impl Terminal {
             prompt_marks: VecDeque::new(),
             command_marks: VecDeque::new(),
             pending_command_finishes: VecDeque::new(),
+            output_range: None,
             last_command_start: None,
             osc_responses: VecDeque::new(),
-            default_fg_rgb: [220, 220, 220],
-            default_bg_rgb: [10, 12, 18],
+            default_fg_rgb: DEFAULT_FG,
+            default_bg_rgb: DEFAULT_BG,
             named_palette: DEFAULT_NAMED_PALETTE,
             cursor_rgb: None,
             tab_stops: default_tab_stops(size.cols),
@@ -984,6 +1013,12 @@ impl Terminal {
         self.pending_progress.drain(..).collect()
     }
 
+    /// True while an integrated command started at or after this instant is
+    /// awaiting its finish marker. Older outer commands (such as SSH) do not count.
+    pub fn command_started_since(&self, since: std::time::Instant) -> bool {
+        self.last_command_start.is_some_and(|start| start >= since)
+    }
+
     /// Drain `(exit_code, duration_ms?)` records for every OSC 133;D the
     /// shell sent since the last drain. The renderer emits one
     /// `pane.command_finish` event per record (with duration when
@@ -1035,6 +1070,19 @@ impl Terminal {
     /// Logical line indices of shell prompts captured via OSC 133;A.
     pub fn prompt_marks(&self) -> &VecDeque<usize> {
         &self.prompt_marks
+    }
+
+    /// Complete rows delimited by a matching OSC C/D pair for this invocation.
+    /// These are shell hints, never authorization to share scrollback.
+    pub fn output_rows(
+        &self,
+        since: std::time::Instant,
+        finished: std::time::Instant,
+    ) -> Option<std::ops::Range<usize>> {
+        let span = self.output_range?;
+        let (at, end) = span.end?;
+        (span.started >= since && at == finished && self.active != ALT)
+            .then_some(span.first..end)
     }
 
     /// Logical line indices where a command was submitted, captured via
@@ -1262,6 +1310,7 @@ impl Terminal {
         let dropped = before - self.scrollback.len();
         shift_marks_after_scrollback_drop(&mut self.prompt_marks, dropped);
         shift_marks_after_scrollback_drop(&mut self.command_marks, dropped);
+        shift_output(&mut self.output_range, dropped);
     }
 
     /// Current maximum number of lines retained in the scrollback ring.
@@ -1279,51 +1328,104 @@ impl Terminal {
         self.scrollback.clear();
         shift_marks_after_scrollback_drop(&mut self.prompt_marks, dropped);
         shift_marks_after_scrollback_drop(&mut self.command_marks, dropped);
+        shift_output(&mut self.output_range, dropped);
     }
 
     pub fn is_on_alt_screen(&self) -> bool {
         self.active == ALT
     }
 
-    pub fn resize(&mut self, size: Size) {
-        let old_rows = self.grids[PRIMARY].size().rows;
-        // Shrinking row count: push the topmost evicted rows into the
-        // primary scrollback so the cursor's view (typically near the
-        // bottom) stays anchored to recent content instead of being cut.
-        if size.rows > 0 && size.rows < old_rows {
-            let evict = old_rows - size.rows;
-            let blank = Cell::default();
-            // Capture the soft-wrap flags of the rows about to be evicted
-            // (0..evict) before scroll_up shifts them off the grid.
-            let evicted_wrapped: Vec<bool> =
-                (0..evict).map(|i| self.grids[PRIMARY].is_wrapped(i)).collect();
-            let evicted = self.grids[PRIMARY].scroll_up(0, old_rows - 1, evict, blank);
-            for (row, wrapped) in evicted.into_iter().zip(evicted_wrapped) {
-                while self.scrollback.len() >= self.scrollback_limit {
-                    if self.scrollback.pop_front().is_none() {
-                        break;
-                    }
-                    // The single line we dropped shifts every surviving
-                    // mark down by one; marks at the (gone) line 0 are
-                    // discarded by the same helper.
-                    shift_marks_after_scrollback_drop(&mut self.prompt_marks, 1);
-                    shift_marks_after_scrollback_drop(&mut self.command_marks, 1);
+    // Keep live primary-screen text intact when the dock changes the grid.
+    // The alternate screen stays a fixed cell canvas owned by its TUI.
+    fn resize_primary(&mut self, size: Size) {
+        let grid = &self.grids[PRIMARY];
+        let old = grid.size();
+        let width = size.cols as usize;
+        let height = size.rows as usize;
+        if width < 2 || height == 0 || old.rows == 0 {
+            self.grids[PRIMARY].resize(size);
+            return;
+        }
+        let cursor = if self.active == PRIMARY {
+            self.cursor
+        } else {
+            self.saved[PRIMARY].map(|s| s.pos).unwrap_or_default()
+        };
+        let rewrap = old.cols != size.cols;
+        let mut rows = Vec::new();
+        let mut cells = Vec::new();
+        let mut mapped = Vec::with_capacity(old.rows as usize);
+        let mut pos = (0, 0);
+        let mut used = 0;
+        for r in 0..old.rows {
+            let row = grid.row(r).unwrap();
+            let wrapped = grid.is_wrapped(r);
+            let mut end = row.iter().rposition(|c| c.ch != ' ' || c.bg != Color::Default
+                || !c.attrs.is_empty() || c.hyperlink != 0).map_or(0, |i| i + 1);
+            if wrapped { end = row.len(); }
+            if r == cursor.row {
+                end = end.max(cursor.col as usize).min(row.len());
+            }
+            mapped.push(rows.len() + usize::from(cells.len() == width));
+            for (i, cell) in row[..end].iter().enumerate() {
+                if cells.len() == width || (cells.len()+1 == width && cell.attrs.contains(CellAttrs::WIDE)) {
+                    rows.push(ScrollbackRow { cells: std::mem::take(&mut cells), wrapped: true });
                 }
-                if self.scrollback_limit > 0 {
-                    self.scrollback.push_back(ScrollbackRow { cells: row, wrapped });
+                if r == cursor.row && i == cursor.col as usize {
+                    pos = (rows.len(), cells.len());
+                }
+                cells.push(*cell);
+            }
+            if r == cursor.row && cursor.col as usize >= end {
+                pos = (rows.len(), cells.len());
+            }
+            if end > 0 || r == cursor.row { used = rows.len()+1; }
+            if !rewrap || !wrapped || r+1 == old.rows {
+                rows.push(ScrollbackRow { cells: std::mem::take(&mut cells), wrapped });
+            }
+        }
+        // Discard unused space below the prompt before evicting any output.
+        let evict = used.saturating_sub(height);
+        let base = self.scrollback.len();
+        for marks in [&mut self.prompt_marks, &mut self.command_marks] {
+            for mark in marks.iter_mut() {
+                if let Some(&next) = mark.checked_sub(base).and_then(|i| mapped.get(i)) {
+                    *mark = base + next;
                 }
             }
-            // Alt screen has no scrollback; just scroll content up.
-            self.grids[ALT].scroll_up(0, old_rows - 1, evict, blank);
-            self.cursor.row = self.cursor.row.saturating_sub(evict);
         }
-        for g in &mut self.grids {
-            g.resize(size);
+        let mut next = Grid::new(size);
+        for (i, mut line) in rows.into_iter().enumerate().take(evict+height) {
+            if i < evict {
+                line.cells.resize(width, Cell::default());
+                self.scrollback.push_back(line);
+            } else {
+                let r = (i-evict) as u16;
+                next.row_mut(r).unwrap()[..line.cells.len()].copy_from_slice(&line.cells);
+                next.set_wrapped(r, line.wrapped);
+            }
         }
-        let cols = size.cols.saturating_sub(1);
-        let rows = size.rows.saturating_sub(1);
-        self.cursor.col = self.cursor.col.min(cols);
-        self.cursor.row = self.cursor.row.min(rows);
+        self.grids[PRIMARY] = next;
+        self.set_scrollback_limit(self.scrollback_limit);
+        let updated = Position {
+            row: pos.0.saturating_sub(evict).min(height-1) as u16,
+            col: pos.1.min(width) as u16,
+        };
+        if self.active == PRIMARY {
+            self.cursor = updated;
+        } else if let Some(saved) = &mut self.saved[PRIMARY] {
+            saved.pos = updated;
+        }
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        self.output_range = None;
+        self.resize_primary(size);
+        self.grids[ALT].resize(size);
+        if self.active == ALT {
+            self.cursor.col = self.cursor.col.min(size.cols.saturating_sub(1));
+            self.cursor.row = self.cursor.row.min(size.rows.saturating_sub(1));
+        }
         // Reset DECSTBM to the full new grid on resize, matching xterm
         // behaviour. Apps that need a custom scroll region (vim, less)
         // re-set it from their SIGWINCH handler, so the brief reset is
@@ -1711,6 +1813,7 @@ impl Terminal {
             prompt_marks: &mut self.prompt_marks,
             command_marks: &mut self.command_marks,
             pending_command_finishes: &mut self.pending_command_finishes,
+            output_range: &mut self.output_range,
             last_command_start: &mut self.last_command_start,
             osc_responses: &mut self.osc_responses,
             default_fg_rgb: &mut self.default_fg_rgb,
@@ -2153,6 +2256,7 @@ impl Terminal {
             prompt_marks: &mut self.prompt_marks,
             command_marks: &mut self.command_marks,
             pending_command_finishes: &mut self.pending_command_finishes,
+            output_range: &mut self.output_range,
             last_command_start: &mut self.last_command_start,
             osc_responses: &mut self.osc_responses,
             default_fg_rgb: &mut self.default_fg_rgb,
@@ -2229,6 +2333,7 @@ struct TerminalPerform<'a> {
     prompt_marks: &'a mut VecDeque<usize>,
     command_marks: &'a mut VecDeque<usize>,
     pending_command_finishes: &'a mut VecDeque<CommandFinish>,
+    output_range: &'a mut Option<OutputRange>,
     last_command_start: &'a mut Option<std::time::Instant>,
     osc_responses: &'a mut VecDeque<String>,
     default_fg_rgb: &'a mut [u8; 3],
@@ -2688,8 +2793,11 @@ impl<'a> TerminalPerform<'a> {
                     // popped line.
                     shift_marks_after_scrollback_drop(self.prompt_marks, 1);
                     shift_marks_after_scrollback_drop(self.command_marks, 1);
+                    shift_output(self.output_range, 1);
                 }
-                if self.scrollback_limit > 0 {
+                if self.scrollback_limit == 0 {
+                    *self.output_range = None;
+                } else {
                     self.scrollback.push_back(ScrollbackRow { cells: row, wrapped });
                 }
             }
@@ -2872,6 +2980,9 @@ impl<'a> TerminalPerform<'a> {
     }
 
     fn erase_in_display(&mut self, mode: u16) {
+        if matches!(mode, 2 | 3) {
+            *self.output_range = None;
+        }
         let size = self.size();
         let last_row = size.rows.saturating_sub(1);
         let last_col = size.cols.saturating_sub(1);
@@ -2899,6 +3010,7 @@ impl<'a> TerminalPerform<'a> {
                     // resolves to the right logical line.
                     shift_marks_after_scrollback_drop(self.prompt_marks, to_drop);
                     shift_marks_after_scrollback_drop(self.command_marks, to_drop);
+                    shift_output(self.output_range, to_drop);
                 }
             }
             _ => {}
@@ -2958,6 +3070,7 @@ impl<'a> TerminalPerform<'a> {
         if *self.active == target {
             return;
         }
+        *self.output_range = None;
         *self.active = target;
     }
 
@@ -4174,8 +4287,8 @@ impl<'a> Perform for TerminalPerform<'a> {
             // OSC 133: shell integration markers.
             //   ;A → prompt start: stored as a navigable mark
             //   ;D[;exit] → command finished: enqueued for `shell.exit`
-            //   ;B, ;C are accepted silently for now
-            "133" if params.len() >= 2 => {
+            //   ;C → command output starts. OSC 633 also supports properties.
+            "133" | "633" if params.len() >= 2 => {
                 match params[1] {
                     // Marks are absolute logical lines = `scrollback.len()
                     // + cursor.row`, which only makes sense on the
@@ -4205,14 +4318,20 @@ impl<'a> Perform for TerminalPerform<'a> {
                         }
                         // Stamp command-start time so the next `;D` can
                         // report the elapsed run duration.
-                        *self.last_command_start = Some(std::time::Instant::now());
+                        let started = std::time::Instant::now();
+                        *self.last_command_start = Some(started);
+                        *self.output_range = (*self.active != ALT && self.cursor.col == 0)
+                            .then_some(OutputRange {
+                                started,
+                                first: self.scrollback.len() + self.cursor.row as usize,
+                                end: None,
+                            });
                     }
                     b"D" => {
-                        let code: i32 = params
+                        let code = params
                             .get(2)
                             .and_then(|p| std::str::from_utf8(p).ok())
-                            .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(0);
+                            .and_then(|s| s.trim().parse::<i32>().ok());
                         // Same cap as notifications / progress — the
                         // renderer drains every frame, but a tight loop
                         // of OSC 133;D between draws could otherwise
@@ -4224,65 +4343,21 @@ impl<'a> Perform for TerminalPerform<'a> {
                         if self.pending_command_finishes.len() >= NOTIFICATIONS_CAP {
                             self.pending_command_finishes.pop_front();
                         }
+                        let received = std::time::Instant::now();
+                        let end = self.scrollback.len() + self.cursor.row as usize;
+                        *self.output_range = self.output_range.take()
+                            .filter(|span| {
+                                span.end.is_none() && span.first <= end && self.cursor.col == 0
+                            })
+                            .map(|span| OutputRange { end: Some((received, end)), ..span });
                         self.pending_command_finishes.push_back(CommandFinish {
-                            exit_code: code,
+                            exit_code: code.unwrap_or(0),
+                            code_reported: code.is_some(),
+                            received,
                             duration_ms,
                         });
                     }
-                    _ => {}
-                }
-            }
-            // OSC 633 — VS Code's shell-integration variant. Mirrors OSC
-            // 133's A/B/C/D sub-codes plus a `P;<key>=<value>` property
-            // setter. The `P;Cwd=<path>` form is the only property that
-            // affects observable state today — it's the most common path
-            // for VS Code's bundled terminal to broadcast the shell's
-            // working directory.
-            "633" if params.len() >= 2 => {
-                match params[1] {
-                    // Same primary-screen-only rule as OSC 133 above —
-                    // marks are absolute logical lines tied to the
-                    // primary scrollback.
-                    b"A" if *self.active != ALT => {
-                        let line = self.scrollback.len() + self.cursor.row as usize;
-                        if self.prompt_marks.back().copied() != Some(line) {
-                            if self.prompt_marks.len() >= PROMPT_MARKS_CAP {
-                                self.prompt_marks.pop_front();
-                            }
-                            self.prompt_marks.push_back(line);
-                        }
-                    }
-                    b"C" => {
-                        if *self.active != ALT {
-                            let line = self.scrollback.len() + self.cursor.row as usize;
-                            if self.command_marks.back().copied() != Some(line) {
-                                if self.command_marks.len() >= PROMPT_MARKS_CAP {
-                                    self.command_marks.pop_front();
-                                }
-                                self.command_marks.push_back(line);
-                            }
-                        }
-                        *self.last_command_start = Some(std::time::Instant::now());
-                    }
-                    b"D" => {
-                        let code: i32 = params
-                            .get(2)
-                            .and_then(|p| std::str::from_utf8(p).ok())
-                            .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(0);
-                        let duration_ms = self
-                            .last_command_start
-                            .take()
-                            .map(|start| start.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                        if self.pending_command_finishes.len() >= NOTIFICATIONS_CAP {
-                            self.pending_command_finishes.pop_front();
-                        }
-                        self.pending_command_finishes.push_back(CommandFinish {
-                            exit_code: code,
-                            duration_ms,
-                        });
-                    }
-                    b"P" if params.len() >= 3 => {
+                    b"P" if params[0] == b"633" && params.len() >= 3 => {
                         // Property form: `OSC 633 ; P ; Key=Value ST`. The
                         // value half can contain `;` and `=` (rare but
                         // possible for paths with literal `=`), so split
@@ -4363,6 +4438,7 @@ impl<'a> Perform for TerminalPerform<'a> {
                     self.scrollback.clear();
                     shift_marks_after_scrollback_drop(self.prompt_marks, dropped);
                     shift_marks_after_scrollback_drop(self.command_marks, dropped);
+                    shift_output(self.output_range, dropped);
                 } else if let Some(msg) = raw.strip_prefix("notify=") {
                     // iTerm2 desktop notification:
                     // `ESC ] 1337 ; notify=<message> ST`. Routes
@@ -5119,6 +5195,7 @@ impl<'a> Perform for TerminalPerform<'a> {
                 self.command_marks.clear();
                 self.pending_lines.clear();
                 self.pending_command_finishes.clear();
+                *self.output_range = None;
                 *self.last_command_start = None;
                 // RIS wipes inline images too — their cell
                 // footprints just got obliterated by the
@@ -5578,6 +5655,18 @@ mod tests {
     }
 
     #[test]
+    fn integrated_command_waits_for_its_own_finish_marker() {
+        let mut t = term(4, 1);
+        let start = std::time::Instant::now();
+        t.advance(b"\x1b]133;C\x07progress #");
+        assert!(t.command_started_since(start));
+        assert!(!t.command_started_since(start + std::time::Duration::from_secs(10)));
+        t.advance(b"\x1b]133;D;37\x07");
+        assert!(!t.command_started_since(start));
+        assert_eq!(t.take_command_finishes()[0].exit_code, 37);
+    }
+
+    #[test]
     fn osc133_d_captures_exit_codes() {
         let mut t = term(4, 1);
         t.advance(b"\x1b]133;D;0\x07");
@@ -5586,6 +5675,8 @@ mod tests {
         let finishes = t.take_command_finishes();
         let codes: Vec<i32> = finishes.iter().map(|f| f.exit_code).collect();
         assert_eq!(codes, vec![0, 130, 0]);
+        assert!(finishes[0].code_reported && finishes[1].code_reported);
+        assert!(!finishes[2].code_reported);
         // No matching `;C` was seen, so each finish has no duration.
         for f in &finishes {
             assert!(f.duration_ms.is_none(), "unexpected duration {:?}", f);
@@ -5842,6 +5933,43 @@ mod tests {
         // scrollback.
         for m in t.prompt_marks() {
             assert!(*m < t.size().rows as usize, "stale mark {m}");
+        }
+    }
+
+    #[test]
+    fn output_rows_are_bound_to_one_command_and_shift_with_scrollback() {
+        let mut t = term(20, 3);
+        t.set_scrollback_limit(2);
+        let since = std::time::Instant::now();
+        t.advance(b"old\r\n$ run\r\n\x1b]633;C\x07one\r\ntwo\r\n\x1b]633;D;0\x07$ ");
+        let at = t.take_command_finishes()[0].received;
+        assert_eq!(t.output_rows(since, at), Some(2..4));
+        assert_eq!(t.output_rows(at + std::time::Duration::from_secs(1), at), None);
+        t.advance(b"next\r\n");
+        assert_eq!(t.output_rows(since, at), Some(1..3));
+        t.advance(b"\x1b]133;C\x07new\r\n\x1b]133;D;1\x07");
+        assert_eq!(t.output_rows(since, at), None);
+        let next = t.take_command_finishes()[0].received;
+        assert_eq!(t.output_rows(since, next), Some(3..4));
+        t.advance(b"\x1b]133;D;1\x07");
+        let extra = t.take_command_finishes()[0].received;
+        assert_eq!(t.output_rows(since, extra), None);
+    }
+
+    #[test]
+    fn output_rows_reject_incomplete_or_replaced_screens() {
+        for bytes in [
+            b"\x1b[?1049h\x1b[?1049l".as_slice(),
+            b"\x1b[2J", b"no newline", b"a\r\nb\r\nc\r\nd\r\n",
+        ] {
+            let mut t = term(20, 3);
+            t.set_scrollback_limit(1);
+            let since = std::time::Instant::now();
+            t.advance(b"\x1b]133;C\x07");
+            t.advance(bytes);
+            t.advance(b"\x1b]133;D;0\x07");
+            let at = t.take_command_finishes()[0].received;
+            assert_eq!(t.output_rows(since, at), None);
         }
     }
 
@@ -6194,12 +6322,12 @@ mod tests {
     #[test]
     fn osc4_query_replies_with_palette_rgb() {
         let mut t = term(4, 1);
-        // Query indexed color 1 (red). Default named palette → [205,49,49].
+        // Query indexed color 1 (red). Default named palette → [247,126,141].
         t.advance(b"\x1b]4;1;?\x07");
         let replies = t.take_osc_responses();
         assert_eq!(
             replies,
-            vec!["\x1b]4;1;rgb:cdcd/3131/3131\x1b\\".to_string()]
+            vec!["\x1b]4;1;rgb:f7f7/7e7e/8d8d\x1b\\".to_string()]
         );
     }
 
@@ -6607,6 +6735,29 @@ mod tests {
             "row 0 should still show abc"
         );
         assert_eq!(t.grid().cell(Position { col: 0, row: 1 }).unwrap().ch, '你');
+    }
+
+    #[test]
+    fn opening_bottom_dock_uses_blank_rows_first() {
+        let mut t = term(18, 12);
+        t.advance(b"ERROR postgres\r\n$ ");
+        t.resize(Size { cols: 18, rows: 5 });
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(row_text(&t, 0).trim_end(), "ERROR postgres");
+        assert_eq!(t.cursor().row, 1);
+    }
+
+    #[test]
+    fn side_dock_round_trips_log_lines_and_cursor() {
+        let mut t = term(20, 6);
+        t.advance(b"ERROR localhost:5432\r\n$ ");
+        t.resize(Size { cols: 10, rows: 6 });
+        assert_eq!(row_text(&t, 1).trim_end(), "lhost:5432");
+        assert!(t.row_wrapped(0, 0));
+        assert_eq!(t.cursor().row, 2);
+        t.resize(Size { cols: 20, rows: 6 });
+        assert_eq!(row_text(&t, 0).trim_end(), "ERROR localhost:5432");
+        assert_eq!(t.cursor(), Position { col: 2, row: 1 });
     }
 
     #[test]

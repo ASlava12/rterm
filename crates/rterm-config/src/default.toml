@@ -49,14 +49,9 @@ height = 640
 #           outside the range are clamped at startup.
 #   Default: 1.0.
 opacity = 1.0
-# os_decorations — let the platform's window manager draw the title bar
-# and borders.
-#   Type:   bool. When false (the rterm default) the renderer paints its
-#           own header strip + tabs + window-control buttons (matches
-#           Chrome / Firefox). Set true to fall back to native chrome
-#           on tiling WMs or when the in-app drag/resize affordances
-#           feel off.
-#   Default: false.
+# os_decorations requests a separate system title bar.
+# By default the tab strip shares a row with window controls.
+# On macOS those controls are always native.
 os_decorations = false
 
 # ── [shell] ───────────────────────────────────────────────────────────
@@ -97,6 +92,8 @@ os_decorations = false
 # name = "prod"
 # program = "ssh"
 # args = ["deploy@prod.example.com"]
+# Keep a remote tmux session. With restore_session, reconnect to it automatically at startup.
+# ssh_tmux = "work"
 # theme = "solarized-dark"
 #
 # [[profiles]]
@@ -121,11 +118,11 @@ scrollback = 10000
 # (same path / format as the `save_scrollback` action).
 #   Type:   bool. Default: false.
 save_scrollback_on_exit = false
-# restore_session — persist (and re-open) the list of tabs across runs.
-# One focused-pane cwd is recorded per tab; splits are NOT preserved
-# (each restored tab opens as a single pane in the saved cwd).
-#   Type:   bool. Default: false.
+# Restore tabs, split sizes, focus, zoom and per-pane working directories.
+# Only managed SSH tmux profiles can reconnect to remote processes.
 restore_session = false
+# Save Rook transcripts and drafts in the local cache on exit.
+restore_rook_chats = false
 # scroll_on_output — snap the view back to live whenever new output
 # arrives (tail-like). Default keeps the user anchored to the line they
 # were reading.
@@ -191,6 +188,8 @@ allow_osc52 = false
 #           default palette).
 #   Default: "".
 theme = ""
+rook_policy = "assist" # readonly | assist | autonomous | free
+rook_dock = "left" # left | bottom | right
 
 # ── [guake] ───────────────────────────────────────────────────────────
 # Guake-style drop-down: when `enabled = true`, the `toggle_guake`
@@ -305,29 +304,29 @@ auto_detect = false
 # xterm-ish defaults. Live-reloaded on save.
 [colors]
 # fg / bg — default foreground / background for `Color::Default` cells.
-# fg      = [220, 220, 220]
-# bg      = [10, 12, 18]
+# fg      = [220, 229, 239]
+# bg      = [17, 22, 32]
 # cursor — fixed cursor block colour. When unset the cursor uses the
 # inverted cell foreground (xterm convention).
 # cursor  = [255, 204, 102]
 
 # Named 16-colour palette (8 normal + 8 bright).
-# black   = [0, 0, 0]
-# red     = [205, 49, 49]
-# green   = [13, 188, 121]
-# yellow  = [229, 229, 16]
-# blue    = [36, 114, 200]
-# magenta = [188, 63, 188]
-# cyan    = [17, 168, 205]
-# white   = [229, 229, 229]
-# bright_black   = [102, 102, 102]
-# bright_red     = [241, 76, 76]
-# bright_green   = [35, 209, 139]
-# bright_yellow  = [245, 245, 67]
-# bright_blue    = [59, 142, 234]
-# bright_magenta = [214, 112, 214]
-# bright_cyan    = [41, 184, 219]
-# bright_white   = [255, 255, 255]
+# black   = [11, 15, 23]
+# red     = [247, 126, 141]
+# green   = [104, 221, 193]
+# yellow  = [236, 193, 113]
+# blue    = [123, 176, 255]
+# magenta = [192, 154, 244]
+# cyan    = [105, 208, 235]
+# white   = [203, 214, 230]
+# bright_black   = [118, 135, 159]
+# bright_red     = [255, 157, 165]
+# bright_green   = [144, 236, 204]
+# bright_yellow  = [255, 218, 147]
+# bright_blue    = [160, 202, 255]
+# bright_magenta = [218, 181, 255]
+# bright_cyan    = [157, 232, 249]
+# bright_white   = [245, 249, 255]
 
 # ── [[keybindings]] ───────────────────────────────────────────────────
 # Custom keybindings. Each entry overrides any built-in default for the
@@ -366,7 +365,7 @@ auto_detect = false
 #   reset_pane, swap_pane_next, swap_pane_prev, toggle_bell_mute,
 #   toggle_broadcast,
 #   open_hovered_url, cycle_theme, cycle_theme_prev, open_settings,
-#   rename_tab, snap_window_left, snap_window_right, snap_window_top,
+#   rename_tab, reconnect_ssh, snap_window_left, snap_window_right, snap_window_top,
 #   snap_window_bottom, maximize_toggle, minimize_window,
 #   restore_window, toggle_guake.
 

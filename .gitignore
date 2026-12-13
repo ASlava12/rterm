@@ -11,3 +11,5 @@ Cargo.lock.bak
 # accident already.
 /test.txt
 /scratch.txt
+
+__pycache__/

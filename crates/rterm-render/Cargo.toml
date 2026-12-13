@@ -8,6 +8,19 @@ authors.workspace = true
 description = "GPU-accelerated text grid renderer for rterm (wgpu + cosmic-text)"
 
 [dependencies]
+getrandom = "0.3"
+subtle = "2.6"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "~1.52.3", features = ["rt", "net", "time", "sync", "macros"] }
+egui = "0.30"
+egui_commonmark = { version = "0.19", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
+egui-wgpu = "0.30"
+egui-winit = { version = "0.30", default-features = false, features = ["clipboard", "wayland", "x11"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+mlua = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 cosmic-text = { workspace = true }
@@ -61,3 +74,6 @@ image = { version = "0.25", default-features = false, features = [
 # so we don't need a build.rs or a heavyweight Win32 crate.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

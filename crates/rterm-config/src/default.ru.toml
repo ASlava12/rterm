@@ -52,14 +52,9 @@ height = 640
 #           Значения вне диапазона клампятся на старте.
 #   По умолчанию: 1.0.
 opacity = 1.0
-# os_decorations — отдать оконному менеджеру отрисовку заголовка и
-# рамок.
-#   Тип:    bool. При false (дефолт rterm) рендерер сам рисует
-#           заголовочную полосу, вкладки и кнопки управления окном
-#           (стиль Chrome / Firefox). Поставьте true, чтобы вернуть
-#           нативные декорации на тайловых WM или если встроенные
-#           drag/resize-области кажутся неудобными.
-#   По умолчанию: false.
+# os_decorations — отдельный системный заголовок окна.
+# При false вкладки и кнопки окна находятся в одной строке.
+# На macOS кнопки окна всегда системные.
 os_decorations = false
 
 # ── [shell] ───────────────────────────────────────────────────────────
@@ -102,6 +97,8 @@ os_decorations = false
 # name = "prod"
 # program = "ssh"
 # args = ["deploy@prod.example.com"]
+# Сохранять удалённую сессию tmux. С restore_session вкладка автоматически подключается к ней при запуске.
+# ssh_tmux = "work"
 # theme = "solarized-dark"
 #
 # [[profiles]]
@@ -127,12 +124,11 @@ scrollback = 10000
 # путь / формат, что и у действия `save_scrollback`).
 #   Тип:    bool. По умолчанию: false.
 save_scrollback_on_exit = false
-# restore_session — сохранять (и восстанавливать на следующем запуске)
-# список вкладок. На вкладку записывается cwd её сфокусированной
-# панели; split'ы НЕ сохраняются — каждая восстановленная вкладка
-# открывается одной панелью в сохранённом cwd.
-#   Тип:    bool. По умолчанию: false.
+# Восстанавливать вкладки, размеры панелей, фокус, масштаб и каталоги.
+# Повторное подключение к удалённым процессам доступно для профилей SSH с tmux.
 restore_session = false
+# Сохранять диалоги и черновики Rook в локальном кеше при выходе.
+restore_rook_chats = false
 # scroll_on_output — снэпать вид к актуальному выводу при любом новом
 # выводе (поведение tail-like). По умолчанию пользователь остаётся на
 # той строке, которую читал.
@@ -199,6 +195,8 @@ allow_osc52 = false
 #           встроенная default-палитра).
 #   По умолчанию: "".
 theme = ""
+rook_policy = "assist" # readonly | assist | autonomous | free
+rook_dock = "left" # left | bottom | right
 
 # ── [guake] ───────────────────────────────────────────────────────────
 # Guake-подобный drop-down: когда `enabled = true`, действие
@@ -313,29 +311,29 @@ auto_detect = false
 # при сохранении.
 [colors]
 # fg / bg — default foreground / background для ячеек `Color::Default`.
-# fg      = [220, 220, 220]
-# bg      = [10, 12, 18]
+# fg      = [220, 229, 239]
+# bg      = [17, 22, 32]
 # cursor — фиксированный цвет курсорного блока. Без значения курсор
 # использует инвертированный foreground ячейки (xterm-конвенция).
 # cursor  = [255, 204, 102]
 
 # Именованная 16-цветовая палитра (8 обычных + 8 ярких).
-# black   = [0, 0, 0]
-# red     = [205, 49, 49]
-# green   = [13, 188, 121]
-# yellow  = [229, 229, 16]
-# blue    = [36, 114, 200]
-# magenta = [188, 63, 188]
-# cyan    = [17, 168, 205]
-# white   = [229, 229, 229]
-# bright_black   = [102, 102, 102]
-# bright_red     = [241, 76, 76]
-# bright_green   = [35, 209, 139]
-# bright_yellow  = [245, 245, 67]
-# bright_blue    = [59, 142, 234]
-# bright_magenta = [214, 112, 214]
-# bright_cyan    = [41, 184, 219]
-# bright_white   = [255, 255, 255]
+# black   = [11, 15, 23]
+# red     = [247, 126, 141]
+# green   = [104, 221, 193]
+# yellow  = [236, 193, 113]
+# blue    = [123, 176, 255]
+# magenta = [192, 154, 244]
+# cyan    = [105, 208, 235]
+# white   = [203, 214, 230]
+# bright_black   = [118, 135, 159]
+# bright_red     = [255, 157, 165]
+# bright_green   = [144, 236, 204]
+# bright_yellow  = [255, 218, 147]
+# bright_blue    = [160, 202, 255]
+# bright_magenta = [218, 181, 255]
+# bright_cyan    = [157, 232, 249]
+# bright_white   = [245, 249, 255]
 
 # ── [[keybindings]] ───────────────────────────────────────────────────
 # Пользовательские keybind'ы. Каждая запись перекрывает встроенный
@@ -376,7 +374,7 @@ auto_detect = false
 #   reset_pane, swap_pane_next, swap_pane_prev, toggle_bell_mute,
 #   toggle_broadcast,
 #   open_hovered_url, cycle_theme, cycle_theme_prev, open_settings,
-#   rename_tab, snap_window_left, snap_window_right, snap_window_top,
+#   rename_tab, reconnect_ssh, snap_window_left, snap_window_right, snap_window_top,
 #   snap_window_bottom, maximize_toggle, minimize_window,
 #   restore_window, toggle_guake.
 

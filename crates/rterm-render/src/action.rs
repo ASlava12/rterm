@@ -84,6 +84,8 @@ pub enum AppAction {
     /// Open the rename overlay for the focused tab. Type a new title +
     /// Enter to apply, Esc to cancel.
     RenameTab,
+    /// Reattach an offline managed SSH profile.
+    ReconnectSsh,
     /// Snap the window to the left half of the current monitor.
     /// Cross-platform snap actions are best-effort:
     /// X11 / Win32 / macOS / FreeBSD-X11 reposition + resize via
@@ -205,6 +207,7 @@ impl AppAction {
             "cycle_theme" | "next_theme" => Self::CycleTheme,
             "cycle_theme_prev" | "prev_theme" | "previous_theme" => Self::CycleThemePrev,
             "open_settings" | "settings" | "preferences" => Self::OpenSettings,
+            "reconnect_ssh" => Self::ReconnectSsh,
             "rename_tab" | "rename" => Self::RenameTab,
             "snap_window_left" | "snap_left" => Self::SnapWindowLeft,
             "snap_window_right" | "snap_right" => Self::SnapWindowRight,
@@ -294,6 +297,7 @@ impl AppAction {
             AppAction::CycleTheme => "cycle_theme",
             AppAction::CycleThemePrev => "cycle_theme_prev",
             AppAction::OpenSettings => "open_settings",
+            AppAction::ReconnectSsh => "reconnect_ssh",
             AppAction::RenameTab => "rename_tab",
             AppAction::SnapWindowLeft => "snap_window_left",
             AppAction::SnapWindowRight => "snap_window_right",
@@ -367,6 +371,7 @@ impl AppAction {
         (AppAction::CycleTheme, "Theme: cycle to next built-in"),
         (AppAction::CycleThemePrev, "Theme: cycle to previous built-in"),
         (AppAction::OpenSettings, "Open settings overlay"),
+        (AppAction::ReconnectSsh, "Reconnect SSH (tmux)"),
         (AppAction::RenameTab, "Rename focused tab…"),
         (AppAction::SnapWindowLeft, "Window: snap to left half"),
         (AppAction::SnapWindowRight, "Window: snap to right half"),

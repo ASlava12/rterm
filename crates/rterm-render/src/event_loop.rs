@@ -45,13 +45,14 @@ impl ApplicationHandler<UserEvent> for App {
             // typical command output mid-line.
             .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 360.0))
             .with_transparent(self.opacity < 1.0)
-            // Hide the OS-drawn titlebar so our Chrome-style header
-            // strip owns the entire top edge. Drag/resize is handled
-            // client-side via `Window::drag_window` and
-            // `Window::drag_resize_window` from the header / window
-            // edge hit tests below. Falls back to OS decorations on
-            // platforms that don't support borderless windows.
-            .with_decorations(self.os_decorations);
+            .with_decorations(self.native_controls());
+        #[cfg(target_os = "macos")]
+        if !self.os_decorations {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs.with_title_hidden(true)
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true);
+        }
         if let Some(icon) = self.icon.as_ref() {
             // `Icon::from_rgba` validates `rgba.len() == 4 * w * h`
             // and refuses anything else — pass through the error
@@ -91,15 +92,18 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(w) = self.waker.clone() {
                     self.spawner.set_waker(w);
                 }
+                let mut chat_targets = std::collections::HashMap::new();
                 if !self.session_restore.is_empty() {
                     let entries = std::mem::take(&mut self.session_restore);
-                    for entry in entries {
-                        // Only apply the per-tab title when a tab was
-                        // actually pushed — a failed spawn would otherwise
-                        // graft this entry's title onto the PREVIOUS tab
-                        // (and emit a wrong tab index).
-                        if !self.new_tab_in(entry.cwd.as_deref()) {
+                    let active = self.session_active.take().unwrap_or(0);
+                    let mut selected = 0;
+                    let mut extra = crate::MAX_SESSION_PANES.saturating_sub(entries.len());
+                    for (index, entry) in entries.into_iter().take(crate::MAX_SESSION_PANES).enumerate() {
+                        if !self.restore_tab(&entry, &mut extra, &mut chat_targets) {
                             continue;
+                        }
+                        if index <= active {
+                            selected = self.tabs.len() - 1;
                         }
                         if let Some(title) = entry.title {
                             if let Some(tab) = self.tabs.last_mut() {
@@ -122,9 +126,14 @@ impl ApplicationHandler<UserEvent> for App {
                             );
                         }
                     }
-                    let active = self.session_active.take().unwrap_or(0);
+                    if self.tabs.is_empty() {
+                        self.new_tab();
+                    }
                     if !self.tabs.is_empty() {
-                        self.active_tab = active.min(self.tabs.len() - 1);
+                        self.active_tab = selected;
+                        self.sync_terminal_size();
+                        self.update_title();
+                        self.ensure_active_tab_visible();
                     }
                 } else {
                     self.new_tab();
@@ -134,6 +143,7 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                     return;
                 }
+                self.load_chats(&chat_targets);
                 self.events.emit("ready", "");
                 // Explicit cursor claim. Without it, Wayland surfaces
                 // can show "no cursor" on first hover because the
@@ -201,6 +211,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.toggle_guake();
             }
+            UserEvent::RookBrowser => {
+                self.poll_linked_chats();
+                if let Some(state) = self.state.as_ref() {
+                    state.window.request_redraw();
+                }
+            }
             UserEvent::Wake => {
                 // A PTY reader produced output while the loop was idle.
                 // Repaint to show it; `schedule_after_frame` then picks
@@ -213,11 +229,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let chat_window = self.save_chats();
         if self.save_scrollback_on_exit {
             self.save_scrollback();
         }
         if self.session_save {
-            self.write_session();
+            self.write_session(chat_window.as_deref());
         }
         self.events.emit("shutdown", "");
         // Drop the GPU state (wgpu surface + device + glyphon atlas +
@@ -245,6 +262,14 @@ impl ApplicationHandler<UserEvent> for App {
         // stale frame. The redraw arm schedules its OWN next wake via
         // `schedule_after_frame`, so exclude it here.
         let needs_repaint = !matches!(event, WindowEvent::RedrawRequested);
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            if self.mac_window_key(event_loop, key) {
+                if let Some(state) = &self.state { state.window.request_redraw(); }
+                return;
+            }
+        }
+        self.route_gui_event(&event);
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
@@ -298,6 +323,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if !focused {
+                    self.release_rook();
                     // Focus left (commonly via Alt+Tab): the OS grabs the
                     // chord, so we never see the key-release for any held
                     // modifier and the cached state would go stale — a
@@ -324,7 +350,7 @@ impl ApplicationHandler<UserEvent> for App {
                             .map(|t| t.focus_tracking())
                             .unwrap_or(false);
                         if tracking {
-                            pane.send_input(seq);
+                            pane.io.write_input(seq);
                         }
                     }
                 }
@@ -342,6 +368,7 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                 }
             }
+            WindowEvent::Ime(_) if self.gui_modal() || self.rook_focused() => {}
             WindowEvent::Ime(ime) => {
                 use winit::event::Ime;
                 match ime {
@@ -423,7 +450,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // was dead code, so drag-select in vim (`mouse=a`) / tmux
                 // copy-mode sent only press+release, never the motion
                 // reports in between.
-                if self.mouse_dragging
+                if self.drag_rook(position.x, position.y) {
+                    // The dock owns this drag, including motion over terminal cells.
+                } else if self.mouse_dragging
                     || self.gap_dragging.is_some()
                     || self.tab_dragging.is_some()
                     || self.tab_drag_pending.is_some()
@@ -455,21 +484,24 @@ impl ApplicationHandler<UserEvent> for App {
                     })
                     .unwrap_or(false);
                 let near_edge =
-                    !self.os_decorations && self.window_edge_at(position.x, position.y).is_some();
+                    !self.native_controls() && self.window_edge_at(position.x, position.y).is_some();
                 if over_header || near_edge {
                     if let Some(state) = self.state.as_ref() {
                         state.window.request_redraw();
                     }
                 }
             }
+            WindowEvent::MouseInput { .. } if self.gui_modal() => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. } => {
                 let (x, y) = (self.cursor_pos.x, self.cursor_pos.y);
                 if self.handle_press(x, y) {
                     event_loop.exit();
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. }
+                if self.rook_hit(self.cursor_pos.x, self.cursor_pos.y) => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, .. } => {
-                self.handle_release();
+                if !self.release_rook() { self.handle_release(); }
             }
             WindowEvent::MouseInput { button: MouseButton::Middle, state: ElementState::Pressed, .. } => {
                 // Middle-click on a tab closes it (browser/tmux
@@ -497,6 +529,7 @@ impl ApplicationHandler<UserEvent> for App {
             // `Ctrl+Shift+V` / middle-click.
             WindowEvent::MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. } => {
                 let (x, y) = (self.cursor_pos.x, self.cursor_pos.y);
+                self.blur_rook();
                 self.open_context_menu(x, y);
             }
             WindowEvent::RedrawRequested => self.on_redraw(event_loop),
@@ -790,7 +823,7 @@ impl App {
                 // OSC responses go straight back to the PTY of the
                 // pane that asked the question.
                 for resp in took_osc {
-                    pane.send_input(resp.as_bytes());
+                    pane.io.write_input(resp.as_bytes());
                 }
                 if let Some(title) = took_title {
                     let payload = pane_text_payload(tab_idx + 1, i + 1, &title);
@@ -979,6 +1012,12 @@ impl App {
                 .get(tab_idx)
                 .and_then(|t| t.pane_at(pane_idx))
             {
+                // Outer OSC boundaries cannot identify a tmux pane.
+                if pane.tmux_key.is_none() {
+                    for panel in self.rook.iter_mut().chain(&mut self.rook_background) {
+                        panel.shell_finish(uid, pane.command_capture.generation(), finish);
+                    }
+                }
                 if let Ok(mut last) = pane.last_exit_code.lock() {
                     *last = Some(finish.exit_code);
                 }
@@ -2260,6 +2299,9 @@ impl App {
                 .unwrap_or(0);
             self.events.emit("frame.tick", &epoch.to_string());
         }
+        // Resolve widget actions before borrowing panes for this frame.
+        self.refresh_rook();
+        self.prepare_gui();
         // 2) Render frame.
         let rects = self.layout_active_tab();
         let header_rect = self.header_rect();
@@ -2281,11 +2323,10 @@ impl App {
         // Bottom-bar dispatch: search prompt wins over the
         // scrollback indicator (rare case: user opens search
         // while scrolled into history — search is the active
-        // gesture). When neither is active, the bar's height
-        // is 0 and `status_bar_spans` returns None.
+        // gesture). Otherwise show the active terminal context.
         let status_bar = if self.search.is_some() {
             self.search_bar_spans(&mut status_bar_storage)
-        } else if self.bottom_bar_has_content() {
+        } else if self.in_scrollback() && !self.broadcast_input {
             self.scrollback_bar_spans(&mut status_bar_storage)
         } else {
             self.status_bar_spans(&mut status_bar_storage)
@@ -2319,6 +2360,7 @@ impl App {
         }
         // Overlay precedence: context menu > palette > settings >
         // help. One overlay at a time keeps input routing tidy.
+        let rook_focus = self.rook_focused();
         let mut help_storage: Vec<String> = Vec::new();
         let (overlay_spans, overlay_rect) =
             if let Some(modal) = self.paste_confirmation.clone() {
@@ -2330,11 +2372,8 @@ impl App {
                     self.paste_confirmation_spans(&modal, &mut help_storage),
                     self.paste_confirmation_rect(&modal),
                 )
-            } else if let Some(rt) = self.rename_tab.clone() {
-                (
-                    self.rename_spans(&rt, &mut help_storage),
-                    self.rename_rect(),
-                )
+            } else if self.gui_modal() {
+                (Vec::new(), None)
             } else if let Some(menu) = self.context_menu.clone() {
                 (
                     self.context_menu_spans(&menu, &mut help_storage),
@@ -2345,8 +2384,6 @@ impl App {
                     Some(s) => (s, self.help_rect()),
                     None => (Vec::new(), None),
                 }
-            } else if self.show_settings {
-                (self.settings_spans(&mut help_storage), self.help_rect())
             } else if self.show_help {
                 (self.help_spans(&mut help_storage), self.help_rect())
             } else if let Some(popup) = self.suggestion_popup.clone() {
@@ -2370,6 +2407,7 @@ impl App {
         let before_panes_quads: Vec<bg::BgQuad> = {
             let mut v = self.tab_bar_quads();
             v.extend(self.pane_split_quads());
+            v.extend(self.rook_quads());
             v
         };
         // Bottom bar quads go in the AFTER-panes pass so they
@@ -2398,7 +2436,7 @@ impl App {
             .as_ref()
             .map(|s| s.text.cell_width())
             .unwrap_or(8.0);
-        let header_clip_os_decorations = self.os_decorations;
+        let header_clip_os_decorations = self.native_controls();
         // IME preedit: composition text drawn inline at the
         // cursor. Computed here (before the `self.state.as_mut()`
         // borrow, which `focused_pane_rect` / cursor reads would
@@ -2417,7 +2455,7 @@ impl App {
             self.ime_anchor = None;
         }
         let preedit_info: Option<(String, PaneRect)> =
-            if self.ime_preedit.is_empty() {
+            if self.ime_preedit.is_empty() || rook_focus {
                 None
             } else {
                 self.state.as_ref().and_then(|s| {
@@ -2534,7 +2572,7 @@ impl App {
                             .pane_at(i)
                             .map(|p| p.scroll_offset.load(Ordering::Relaxed))
                             .unwrap_or(0),
-                        focused: Some(i) == tab.focused_index(),
+                        focused: !rook_focus && Some(i) == tab.focused_index(),
                         rect: *rect,
                         selection: sel,
                         blink_on,
@@ -2647,7 +2685,7 @@ impl App {
             let header_right_draw =
                 header_right.map(|(spans, rect)| HeaderRightDraw { spans, rect });
             let status_bar_draw =
-                status_bar.map(|(spans, rect)| StatusBarDraw { spans, rect });
+                status_bar.map(|(spans, rect)| StatusBarDraw { spans, rect, editing: self.search.is_some() });
             // IME preedit inline draw: accent-coloured composition
             // spans at the cursor. Storage outlives the borrowed
             // spans below.
@@ -2656,29 +2694,12 @@ impl App {
                 spans: vec![(text.as_str(), preedit_accent, false)],
                 rect: *rect,
             });
-            // Paste-confirmation modal in Edit mode wants
-            // wrap-off so its mini-editor reads "1 buffer
-            // line == 1 visual row" — the click-to-cursor
-            // hit-test math relies on this. The settings
-            // overlay needs the same guarantee: its click
-            // hit-zones (`settings_hits`) are computed as
-            // `row × line_height`, so a word-wrapped line
-            // would shift every row below it away from its
-            // hit rect. Wrap-off keeps buttons clickable at
-            // any font size (overflow clips at the panel
-            // edge instead of re-flowing).
-            let settings_overlay_shown = self.show_settings
-                && self.paste_confirmation.is_none()
-                && self.rename_tab.is_none()
-                && self.context_menu.is_none()
-                && self.palette.is_none();
             // The paste modal (BOTH Edit and Confirm) needs
             // wrap-off. Edit's click-to-cursor relies on it; the
             // Confirm button hit-test derives the button row as a
             // logical-line count, so a wrapped preview line would
             // push the visual button row below its hit rect.
-            let overlay_nowrap = settings_overlay_shown
-                || self.paste_confirmation.is_some();
+            let overlay_nowrap = self.paste_confirmation.is_some();
             let overlay_draw = overlay_rect.map(|rect| OverlayDraw {
                 spans: overlay_spans,
                 rect,
@@ -2723,14 +2744,9 @@ impl App {
                     0.55,
                     panel_radius + pad,
                 ));
-                // Panel body — slightly darker than the
-                // terminal bg so it's recognisable as a card.
+                // Contrast the card against both light and dark themes.
                 let bg = palette::default_bg();
-                let panel = [
-                    bg[0].saturating_sub(6),
-                    bg[1].saturating_sub(6),
-                    bg[2].saturating_sub(6),
-                ];
+                let panel = bg.map(|c| if bg[1] > 140 { c.saturating_sub(10) } else { c.saturating_add(12) });
                 after_panes_quads.push(bg::BgQuad::from_srgb_rounded(
                     [rect.left, rect.top],
                     [rect.width, rect.height],
@@ -2739,7 +2755,7 @@ impl App {
                     panel_radius,
                 ));
                 // Accent border on the leading edge.
-                let accent = palette::default_fg().map(|c| c.saturating_sub(40));
+                let accent = palette::accent();
                 after_panes_quads.push(bg::BgQuad::from_srgb(
                     [rect.left, rect.top + panel_radius],
                     [2.0, rect.height - panel_radius * 2.0],
