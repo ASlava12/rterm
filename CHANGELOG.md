@@ -5,6 +5,10 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
+## [0.0.14] — 2026-12-13
+
+Includes the changes from 0.0.13. The original build used a retired Apple Silicon runner and did not publish binaries. The release workflow now uses the current macOS runner.
+
 ## [0.0.13] — 2026-12-13
 
 - Added an optional Rook dock with independent chats, permission modes, tool progress, screen queries and verified terminal actions.
