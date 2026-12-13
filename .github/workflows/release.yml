@@ -97,7 +97,7 @@ jobs:
           # back — the build steps below are target-parameterised
           # and don't need any other change.
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin: rterm
           - target: x86_64-pc-windows-msvc
