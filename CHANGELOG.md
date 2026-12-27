@@ -5,7 +5,9 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
-## [0.0.16] — 2026-12-27
+## [0.0.17] — 2026-12-27
+
+Includes the Rook update from 0.0.16. That build stopped before publication. The screen tests now follow the module order required by Clippy 1.101.
 
 - Updated the optional Apple Silicon app bundle to Rook and rookd 0.25.0. This release improves context retention in long sessions and detects repeated tool loops.
 - For standalone installations, update both Rook and rookd to 0.25.0 to get the same improvements.

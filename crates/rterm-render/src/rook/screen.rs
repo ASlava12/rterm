@@ -157,62 +157,6 @@ impl crate::Pane {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rook::{request_body, Panel, Source};
-
-    #[test]
-    fn splits_use_local_cursor_and_reject_inconsistent_geometry() {
-        let mut p = crate::tests::test_pane("ssh");
-        p.tmux_key = Some("lab".into());
-        let paint = |status: &str| {
-            let mut t = p.terminal.lock().unwrap();
-            t.resize(rterm_core::Size { cols: 64, rows: 8 });
-            t.advance(format!("\x1b[?1049h\x1b[2J\x1b[HABOVE\x1b[4;1HLEFT\x1b[4;34HRIGHT\x1b[8;1H {status}  ·  bash  · work\x1b[4;39H").as_bytes());
-        };
-        paint("tty %7 31x4+33+3/64x7");
-        let s = read(&p, 0).unwrap();
-        assert_eq!(s.text.trim(), "RIGHT");
-        assert_eq!((s.cursor.col, s.cursor.row), (5, 0));
-        assert_eq!(s.id, Some(7));
-        assert!(read(&p, 1).is_none());
-        for status in [
-            "tty %7 31x4+33+3/65x7",
-            "tty %7 31x4+33+3/64x6",
-            "tty %7 32x4+33+3/64x7",
-            "tty %7 65535x4+33+3/64x7",
-            "tty %7 31x5+33+3/64x7",
-            "tty %7 31x4+0+3/64x7",
-            "tty %7 31x4+33",
-            "sync %7 31x4+33+3/64x7",
-            "copy %7 31x4+33+3/64x7",
-            "keys %7 31x4+33+3/64x7",
-        ] {
-            paint(status);
-            assert!(read(&p, 0).is_none(), "{status}");
-        }
-    }
-
-    #[test]
-    fn history_stays_with_its_inner_pane() {
-        let mut panel = Panel {
-            uid: 1,
-            tmux_id: Some(7),
-            sent: "question".into(),
-            answer: "reply".into(),
-            source: Some(Source::Chat),
-            ..Default::default()
-        };
-        panel.finish_turn("");
-        assert_eq!(request_body(&panel, None)["history"][0]["answer"], "reply");
-        for id in [Some(8), None] {
-            panel.tmux_id = id;
-            assert!(request_body(&panel, None).get("history").is_none());
-        }
-    }
-}
-
 /// The terminal that owns an action, with an optional snapshot from a
 /// specifically addressed tmux pane. Only the local variant may write a PTY.
 #[derive(Clone, Copy)]
@@ -277,5 +221,61 @@ impl Target<'_> {
             return self.tmux_inputs.lock().unwrap().empty(id);
         }
         self.pane.rook_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rook::{request_body, Panel, Source};
+
+    #[test]
+    fn splits_use_local_cursor_and_reject_inconsistent_geometry() {
+        let mut p = crate::tests::test_pane("ssh");
+        p.tmux_key = Some("lab".into());
+        let paint = |status: &str| {
+            let mut t = p.terminal.lock().unwrap();
+            t.resize(rterm_core::Size { cols: 64, rows: 8 });
+            t.advance(format!("\x1b[?1049h\x1b[2J\x1b[HABOVE\x1b[4;1HLEFT\x1b[4;34HRIGHT\x1b[8;1H {status}  ·  bash  · work\x1b[4;39H").as_bytes());
+        };
+        paint("tty %7 31x4+33+3/64x7");
+        let s = read(&p, 0).unwrap();
+        assert_eq!(s.text.trim(), "RIGHT");
+        assert_eq!((s.cursor.col, s.cursor.row), (5, 0));
+        assert_eq!(s.id, Some(7));
+        assert!(read(&p, 1).is_none());
+        for status in [
+            "tty %7 31x4+33+3/65x7",
+            "tty %7 31x4+33+3/64x6",
+            "tty %7 32x4+33+3/64x7",
+            "tty %7 65535x4+33+3/64x7",
+            "tty %7 31x5+33+3/64x7",
+            "tty %7 31x4+0+3/64x7",
+            "tty %7 31x4+33",
+            "sync %7 31x4+33+3/64x7",
+            "copy %7 31x4+33+3/64x7",
+            "keys %7 31x4+33+3/64x7",
+        ] {
+            paint(status);
+            assert!(read(&p, 0).is_none(), "{status}");
+        }
+    }
+
+    #[test]
+    fn history_stays_with_its_inner_pane() {
+        let mut panel = Panel {
+            uid: 1,
+            tmux_id: Some(7),
+            sent: "question".into(),
+            answer: "reply".into(),
+            source: Some(Source::Chat),
+            ..Default::default()
+        };
+        panel.finish_turn("");
+        assert_eq!(request_body(&panel, None)["history"][0]["answer"], "reply");
+        for id in [Some(8), None] {
+            panel.tmux_id = id;
+            assert!(request_body(&panel, None).get("history").is_none());
+        }
     }
 }
