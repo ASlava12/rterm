@@ -5,10 +5,11 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
-## [0.0.18] — 2026-12-28
+## [0.0.19] — 2026-12-28
 
-- Updated the optional Apple Silicon app bundle to Rook and rookd 0.26.0.
-- Standalone archives remain independent of Rook. For project sessions, install both Rook and rookd 0.26.0.
+- The Apple Silicon app bundles Rook and rookd 0.26.1 from [commit d765595e](https://github.com/ASlava12/rook/commit/d765595e91689d1336d51ab7e7d6bd15fd9bc78b). The 0.0.18 build was cancelled before publication.
+- Rook now preserves complete native tool calls when an OpenAI-compatible provider explicitly confirms tool use but leaves a leading `[thinking]` block open. This works for streamed and regular responses. Permission checks still apply.
+- If an older rookd is running, let its tasks finish and restart it. Use `/continue` in the affected session to resume.
 
 ## [0.0.17] — 2026-12-27
 
