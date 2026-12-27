@@ -5,6 +5,11 @@ All notable changes to rterm are recorded here. Format loosely follows
 workspace `Cargo.toml`. A release is cut by tagging `v<version>`, which
 triggers the binary-publishing workflow.
 
+## [0.0.16] — 2026-12-27
+
+- Updated the optional Apple Silicon app bundle to Rook and rookd 0.25.0. This release improves context retention in long sessions and detects repeated tool loops.
+- For standalone installations, update both Rook and rookd to 0.25.0 to get the same improvements.
+
 ## [0.0.15] — 2026-12-13
 
 - Ask about terminal history, local log files and SSH logs in Russian or English. The `/logs` command is optional.

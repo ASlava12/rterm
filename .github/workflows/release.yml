@@ -171,12 +171,12 @@ jobs:
           tar -czf "$stage.tar.gz" "$stage"
           echo "ARTIFACT=$stage.tar.gz" >> "$GITHUB_ENV"
 
-      - name: Check out Rook 0.23.2 for the optional macOS app
+      - name: Check out Rook 0.25.0 for the optional macOS app
         if: runner.os == 'macOS'
         uses: actions/checkout@v4
         with:
           repository: ASlava12/rook
-          ref: 24b033d9d5977c2bf23315f83fc55d95142b269a
+          ref: 89d3b2a9eee5ca09a433b9657f909743f11933dd
           path: rook-src
           persist-credentials: false
 

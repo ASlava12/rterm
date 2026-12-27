@@ -17,7 +17,7 @@ install -m 755 "$terminal" "$bin/rterm"
 for helper in rook rookd; do
     install -m 755 "$rook/target/release/$helper" "$bin/$helper"
     codesign --force --sign - "$bin/$helper"
-    [[ $("$bin/$helper" --version) == "$helper 0.23.2" ]]
+    [[ $("$bin/$helper" --version) == "$helper 0.25.0" ]]
 done
 for license in LICENSE-MIT LICENSE-APACHE; do
     cp "$license" "$resources/$license"

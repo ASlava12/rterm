@@ -153,7 +153,7 @@ For ties, click a result or use **↑/↓** and **Enter**.
 In terminal mode, other questions use a separate `rook ask` process only on submission.
 No agent installation is required to use the terminal. Set `RTERM_ROOK=off`
 to hide the button and release the shortcut, or set it to the path of a
-Rook executable. The optional Apple Silicon `with-rook` zip includes an ad hoc signed, unnotarized rterm.app with both helpers. The standalone archives still work without an agent. On macOS, rterm first checks for a bundled `rook` in Contents/MacOS. Otherwise it looks up `rook` on PATH. Use [Rook 0.23.2](https://github.com/ASlava12/rook/tree/24b033d9d5977c2bf23315f83fc55d95142b269a) with its matching daemon for project sessions. The CLI needs
+Rook executable. The optional Apple Silicon `with-rook` zip includes an ad hoc signed, unnotarized rterm.app with both helpers. The standalone archives still work without an agent. On macOS, rterm first checks for a bundled `rook` in Contents/MacOS. Otherwise it looks up `rook` on PATH. Use [Rook 0.25.0](https://github.com/ASlava12/rook/tree/89d3b2a9eee5ca09a433b9657f909743f11933dd) with its matching daemon for project sessions. The CLI needs
 `ask --mcp-stdio` and `check-command`. Use `./run-with-rook.sh` with the
 two sibling checkouts to build both. Select a model with tool calling support.
 
